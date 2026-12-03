@@ -6,21 +6,28 @@
  * and Ctrl+Alt+C toggle command with clean disposal on unload/host switch.
  */
 
+import { defineAsyncComponent } from "vue"
 import { defineExtension } from "@kohakuterrarium/ui-sdk"
 
 import { CreatureGraphBadge } from "./src/CreatureGraphBadge.js"
 import { DockLensOverlay } from "./src/DockLensOverlay.js"
-import { InspectorTab } from "./src/InspectorTab.js"
-import { SettingsView } from "./src/SettingsView.js"
 import { disposeLensStore, initLensStore } from "./src/store.js"
+
+const LazyInspectorTab = defineAsyncComponent(() =>
+  import("./src/InspectorTab.js").then((mod) => mod.InspectorTab),
+)
+
+const LazySettingsView = defineAsyncComponent(() =>
+  import("./src/SettingsView.js").then((mod) => mod.SettingsView),
+)
 
 export default defineExtension((kt) => {
   const store = initLensStore(kt)
 
   kt.registerOverlay("stage", DockLensOverlay)
-  kt.registerTab("inspector", InspectorTab)
+  kt.registerTab("inspector", LazyInspectorTab)
   kt.registerGraphBadge("watermark", CreatureGraphBadge)
-  kt.registerSettingsSection("preferences", SettingsView)
+  kt.registerSettingsSection("preferences", LazySettingsView)
 
   kt.registerCommand("toggle-lens", () => {
     if (!kt.isOverlayVisible("stage")) {

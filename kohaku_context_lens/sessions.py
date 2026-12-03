@@ -1,8 +1,9 @@
 import asyncio
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any
@@ -146,12 +147,14 @@ def scoped_saved_paths(session_dir: Path) -> Iterator[tuple[str, Path]]:
                 yield normalize_session_stem(path), resolved
 
 
-def saved_candidates(session_dir: Path) -> list[tuple[str, Path, float, int]]:
+def saved_candidates(session_dir: Path) -> list[tuple[str, Path, float, int, int]]:
     candidates = []
     for name, path in scoped_saved_paths(session_dir):
         info = path.stat()
         if S_ISREG(info.st_mode):
-            candidates.append((name, path, info.st_mtime, info.st_size))
+            candidates.append(
+                (name, path, info.st_mtime, info.st_size, info.st_mtime_ns)
+            )
     return sorted(candidates, key=lambda row: (-row[2], row[0]))[:50]
 
 
@@ -208,6 +211,11 @@ def saved_agents(store: SessionStore) -> list[str]:
     )
 
 
+@lru_cache(maxsize=256)
+def _cached_saved_agents(path: Path, mtime_ns: int, size: int) -> tuple[str, ...]:
+    return tuple(read_saved(path, saved_agents))
+
+
 async def list_targets(service: TerrariumService, session_dir: Path) -> Targets:
     targets: Targets = {"live_sessions": [], "saved_sessions": []}
     if isinstance(service, LocalTerrariumService):
@@ -226,17 +234,15 @@ async def list_targets(service: TerrariumService, session_dir: Path) -> Targets:
                     }
                 )
     attached = attached_stores(service)
-    for name, path, mtime, size in await asyncio.to_thread(
+    for name, path, mtime, size, mtime_ns in await asyncio.to_thread(
         saved_candidates, session_dir
     ):
         store = attached.get(path)
         agents = (
             await store.run(saved_agents, store)
             if store is not None
-            else await asyncio.to_thread(
-                read_saved,
-                path,
-                saved_agents,
+            else list(
+                await asyncio.to_thread(_cached_saved_agents, path, mtime_ns, size)
             )
         )
         targets["saved_sessions"].append(
@@ -283,7 +289,7 @@ def selected_events(
     ]
 
 
-def recorded_model(events: list[dict[str, Any]]) -> str | None:
+def recorded_model(events: Sequence[Row]) -> str | None:
     for row in reversed(events):
         if event_kind(row) not in ("session_info", "llm_call", "token_usage"):
             continue
@@ -420,8 +426,12 @@ async def live_row(
     enabled = config.enabled if config is not None else None
     # Reading the existing ledger avoids token_snapshot(), which can seed or create it.
     ledger = getattr(agent, "_token_ledger", None)
-    has_live_prompt = isinstance(ledger, TokenLedger) and ledger._context_known
-    live_prompt = positive_int(ledger.context_tokens) if has_live_prompt else None
+    known_ledger = (
+        ledger if isinstance(ledger, TokenLedger) and ledger._context_known else None
+    )
+    live_prompt = (
+        positive_int(known_ledger.context_tokens) if known_ledger is not None else None
+    )
     store = live_store(service, creature)
     usage = (
         await store.run(
@@ -436,7 +446,7 @@ async def live_row(
     )
     if not usage.events and (sample := latest_live_sample(agent)) is not None:
         usage = replace(usage, perf=sample)
-    if has_live_prompt:
+    if known_ledger is not None:
         usage = replace(usage, last_prompt=live_prompt)
     context = make_context(
         target["llm_name"],
@@ -804,7 +814,7 @@ async def handoff_live(
             for row in await local.channel_history(session_id, name, limit=8)
         )
     listen = list(getattr(creature, "listen_channels", ()))
-    send = list(getattr(creature, "send_channels", ()))
+    send: list[str] = list(getattr(creature, "send_channels", ()))
     send.extend(
         dest
         for item in getattr(agent.config, "output_wiring", ())

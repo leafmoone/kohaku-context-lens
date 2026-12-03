@@ -35,6 +35,7 @@ const RING_RADIUS = 7
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
 const OWNS_INPUT_SELECTOR =
   "input, textarea, select, [contenteditable='true'], .el-overlay, .el-popper"
+const DOCK_VISIBILITY_ATTRS = ["style", "class", "hidden", "aria-hidden"]
 
 function isElementExplicitlyHidden(el) {
   if (!el || typeof el.closest !== "function") return true
@@ -192,7 +193,9 @@ export const DockLensOverlay = defineComponent({
     let slotHost = null
     let anchorDockEl = null
     let wasDockCollapsed = false
+    let isMounted = false
     let domObserver = null
+    const observedEntries = new Map()
     let syncFrameId = null
 
     function clearSyncSchedule() {
@@ -209,7 +212,93 @@ export const DockLensOverlay = defineComponent({
       if (slotHost && slotHost.parentElement) {
         slotHost.parentElement.removeChild(slotHost)
       }
+      anchorDockEl = null
       dockSlotTarget.value = null
+    }
+
+    function buildObserverPlan(mountedCapsule) {
+      const plan = new Map()
+      if (typeof document === "undefined" || !document.body) return plan
+
+      if (mountedCapsule && mountedCapsule.isConnected !== false) {
+        plan.set(mountedCapsule, {
+          tag: "capsule",
+          options: { childList: true, subtree: true },
+        })
+        let cursor = mountedCapsule.parentElement
+        while (cursor && cursor.nodeType === 1 && cursor !== document.documentElement) {
+          if (cursor === document.body) {
+            plan.set(cursor, {
+              tag: "body-shallow",
+              options: { childList: true, subtree: false },
+            })
+            break
+          }
+          plan.set(cursor, {
+            tag: "ancestor",
+            options: {
+              childList: true,
+              attributes: true,
+              attributeFilter: DOCK_VISIBILITY_ATTRS,
+              subtree: false,
+            },
+          })
+          cursor = cursor.parentElement
+        }
+        return plan
+      }
+
+      plan.set(document.body, {
+        tag: "body-wait",
+        options: { childList: true, subtree: true },
+      })
+      if (typeof document.querySelectorAll === "function") {
+        const hiddenDocks = Array.from(document.querySelectorAll('[data-test="v2-dock"]'))
+        for (const dockEl of hiddenDocks) {
+          let cursor = dockEl
+          while (
+            cursor &&
+            cursor.nodeType === 1 &&
+            cursor !== document.body &&
+            cursor !== document.documentElement
+          ) {
+            if (!plan.has(cursor)) {
+              plan.set(cursor, {
+                tag: "hidden-ancestor",
+                options: {
+                  attributes: true,
+                  attributeFilter: DOCK_VISIBILITY_ATTRS,
+                  subtree: false,
+                },
+              })
+            }
+            cursor = cursor.parentElement
+          }
+        }
+      }
+      return plan
+    }
+
+    function configureDomObserver(mountedCapsule) {
+      if (!isMounted || !domObserver) return
+      const plan = buildObserverPlan(mountedCapsule)
+      let unchanged = observedEntries.size === plan.size
+      if (unchanged) {
+        for (const [node, entry] of plan.entries()) {
+          if (observedEntries.get(node) !== entry.tag) {
+            unchanged = false
+            break
+          }
+        }
+      }
+      if (unchanged) return
+
+      domObserver.disconnect()
+      observedEntries.clear()
+      for (const [node, entry] of plan.entries()) {
+        domObserver.observe(node, entry.options)
+        observedEntries.set(node, entry.tag)
+      }
     }
 
     function syncDockSlot() {
@@ -219,6 +308,7 @@ export const DockLensOverlay = defineComponent({
       if (!found || !found.capsuleEl) {
         wasDockCollapsed = false
         detachSlotHost()
+        configureDomObserver(null)
         return
       }
       if (!wasDockCollapsed && found.collapsed && store && store.state.popoverOpen) {
@@ -231,20 +321,27 @@ export const DockLensOverlay = defineComponent({
         slotHost.setAttribute("data-test", "kcl-dock-slot")
         slotHost.setAttribute("data-kcl-dock-slot", "true")
       }
-      if (!slotHost) return
+      if (!slotHost) {
+        configureDomObserver(null)
+        return
+      }
       if (slotHost.parentElement !== found.capsuleEl) {
         found.capsuleEl.insertBefore(slotHost, found.capsuleEl.firstChild || null)
       }
       if (dockSlotTarget.value !== slotHost) {
         dockSlotTarget.value = slotHost
       }
+      configureDomObserver(
+        slotHost.parentElement === found.capsuleEl ? found.capsuleEl : null,
+      )
     }
 
     function scheduleDockSync() {
-      if (syncFrameId !== null) return
+      if (!isMounted || syncFrameId !== null) return
       if (typeof requestAnimationFrame === "function") {
         syncFrameId = requestAnimationFrame(() => {
           syncFrameId = null
+          if (!isMounted) return
           syncDockSlot()
           if (store && store.state.popoverOpen) {
             updatePopoverPosition()
@@ -253,6 +350,7 @@ export const DockLensOverlay = defineComponent({
       } else {
         syncFrameId = setTimeout(() => {
           syncFrameId = null
+          if (!isMounted) return
           syncDockSlot()
           if (store && store.state.popoverOpen) {
             updatePopoverPosition()
@@ -343,20 +441,15 @@ export const DockLensOverlay = defineComponent({
     }
 
     onMounted(() => {
-      syncDockSlot()
+      isMounted = true
       if (typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.body) {
         domObserver = new MutationObserver((records) => {
           if (!shouldIgnoreMutation(records)) {
             scheduleDockSync()
           }
         })
-        domObserver.observe(document.body, {
-          childList: true,
-          subtree: true,
-          attributes: true,
-          attributeFilter: ["style", "class", "hidden", "aria-hidden"],
-        })
       }
+      syncDockSlot()
       if (typeof document !== "undefined") {
         document.addEventListener("pointerdown", onDocumentPointerDown, true)
       }
@@ -367,12 +460,18 @@ export const DockLensOverlay = defineComponent({
     })
 
     onBeforeUnmount(() => {
+      isMounted = false
       clearSyncSchedule()
       if (domObserver) {
         domObserver.disconnect()
         domObserver = null
       }
+      observedEntries.clear()
       detachSlotHost()
+      slotHost = null
+      triggerBtnEl.value = null
+      popoverEl.value = null
+      wasDockCollapsed = false
       if (typeof document !== "undefined") {
         document.removeEventListener("pointerdown", onDocumentPointerDown, true)
       }
@@ -452,6 +551,7 @@ export const DockLensOverlay = defineComponent({
       async (open) => {
         if (open) {
           await nextTick()
+          if (!isMounted) return
           syncDockSlot()
           updatePopoverPosition()
         }
@@ -462,6 +562,7 @@ export const DockLensOverlay = defineComponent({
       () => [store ? store.state.work.sessionId : "", store ? store.state.work.creatureId : ""],
       async () => {
         await nextTick()
+        if (!isMounted) return
         syncDockSlot()
       },
     )
