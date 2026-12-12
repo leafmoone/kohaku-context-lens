@@ -44,7 +44,7 @@ def event_kind(event: Row) -> str:
 
 
 def timestamp(value: object) -> float | None:
-    if type(value) in (int, float):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
     if isinstance(value, str):
         try:
@@ -94,7 +94,10 @@ def turn_metrics(turn: Turn, completion: int) -> PerfMetrics:
             turn_time(turn, "started_at", None), turn_time(turn, "ended_at", None)
         )
         return metrics(duration, None, 0, completion)
-    duration = sum(d for _, _, d in timed if d is not None)
+    complete = (
+        len(timed) == len(turn.timing) and sum(n for _, n, _ in timed) == completion
+    )
+    duration = sum(d for _, _, d in timed if d is not None) if complete else None
     decode = [
         (n, d - t)
         for m, n, d in timed
@@ -105,30 +108,75 @@ def turn_metrics(turn: Turn, completion: int) -> PerfMetrics:
         "duration_ms": duration,
         "ttft_ms": first["ttft_ms"],
         "prefill_tps": first["prefill_tps"],
-        "decode_tps": rate(sum(n for n, _ in decode), sum(d for _, d in decode)),
-        "e2e_tps": rate(sum(n for _, n, _ in timed), duration),
+        "decode_tps": rate(completion, sum(d for _, d in decode))
+        if complete and len(decode) == len(timed)
+        else None,
+        "e2e_tps": rate(completion, duration),
     }
+
+
+def usage_summary(
+    rollups: Sequence[Row], events: Sequence[Row], samples: dict[int, Row]
+) -> tuple[float | None, PerfMetrics]:
+    """Summarize the last turn without materializing a chart for an unselected creature."""
+    last = max((turn_index(row) or 0 for row in rollups), default=0)
+    synthetic = not last and not any(turn_index(row) for row in events)
+    group = 1
+    for row in events:
+        kind = event_kind(row)
+        if kind in ("token_usage", "turn_token_usage"):
+            last = max(last, group if synthetic else turn_index(row) or 0)
+            if kind == "turn_token_usage":
+                group += 1
+    turns, _, latest_call = _collect(rollups, events, samples, last)
+    turn = turns.get(last)
+    counts = _counts(last, turn) if turn else None
+    if turn is None or counts is None:
+        return None, metrics(None, None, 0, 0)
+    return hit_rate(*counts[:2]), _latest_perf(last, turn, counts[2], latest_call)
 
 
 def cache_series(rollups: Sequence[Row], events: Sequence[Row]) -> list[CacheTurn]:
     return cache_reading(rollups, events, {})[0]
 
 
-def cache_reading(
-    rollups: Sequence[Row], events: Sequence[Row], samples: dict[int, Row]
-) -> tuple[list[CacheTurn], PerfMetrics]:
+def _counts(index: int, turn: Turn) -> tuple[int, int, int] | None:
+    if index == 0 and turn.calls is not None:
+        return turn.calls
+    total = turn.rollup if turn.rollup is not None else turn.total
+    return token_counts(total) if total is not None else turn.calls
+
+
+def _latest_perf(
+    index: int, turn: Turn, completion: int, call: tuple[int, PerfMetrics] | None
+) -> PerfMetrics:
+    if (
+        call is not None
+        and call[0] == index
+        and (call[1]["duration_ms"] is not None or len(turn.timing) != 1)
+    ):
+        return call[1]
+    return turn_metrics(turn, completion)
+
+
+def _collect(
+    rollups: Sequence[Row],
+    events: Sequence[Row],
+    samples: dict[int, Row],
+    target: int | None,
+):
     turns: dict[int, Turn] = {}
-    for row in rollups:
-        if index := turn_index(row):
-            turns[index] = Turn(rollup=row)
-    trigger_turns = not turns and not any(turn_index(event) for event in events)
+    for rollup in rollups:
+        if (index := turn_index(rollup)) and (target is None or target == index):
+            turns[index] = Turn(rollup=rollup)
+    trigger_turns = not rollups and not any(turn_index(event) for event in events)
     trigger_index = 1
     markers: dict[int, Marker] = {}
     round_start: tuple[int | None, object, float | None] | None = None
     latest_call: tuple[int, PerfMetrics] | None = None
     for position, event in enumerate(events):
         kind, ts = event_kind(event), timestamp(event.get("ts"))
-        if reason := _MARKERS.get(kind):
+        if target is None and (reason := _MARKERS.get(kind)):
             eid = event.get("event_id")
             markers[position] = Marker(
                 reason, kind, eid if type(eid) is int else None, ts
@@ -150,6 +198,11 @@ def cache_reading(
             if kind == "turn_token_usage":
                 trigger_index += 1
         if not index:
+            if kind not in ("token_usage", "turn_token_usage"):
+                continue
+            # Zero is the unassigned bucket; never attribute a legacy call to a numbered sibling.
+            index = 0
+        if target is not None and index != target:
             continue
         turn = turns.setdefault(index, Turn())
         if ts is not None:
@@ -174,13 +227,21 @@ def cache_reading(
                 else None
             )
             round_start = None
-            sample = samples.get(event.get("event_id"), {})
+            eid = event.get("event_id")
+            sample = samples.get(eid, {}) if isinstance(eid, int) else {}
             duration = timestamp(sample.get("duration_ms")) or elapsed_ms(start, ts)
             ttft = timestamp(sample.get("ttft_ms"))
             perf = metrics(duration, ttft, right[0], right[2])
             turn.timing.append((perf, right[2]))
             latest_call = (index, perf)
 
+    return turns, markers, latest_call
+
+
+def cache_reading(
+    rollups: Sequence[Row], events: Sequence[Row], samples: dict[int, Row]
+) -> tuple[list[CacheTurn], PerfMetrics]:
+    turns, markers, latest_call = _collect(rollups, events, samples, None)
     positions = list(markers)
     by_time = sorted(
         (marker.ts, pos) for pos, marker in markers.items() if marker.ts is not None
@@ -189,8 +250,7 @@ def cache_reading(
     series: list[CacheTurn] = []
     previous = None
     for index, turn in sorted(turns.items()):
-        usage = turn.rollup if turn.rollup is not None else turn.total
-        counts = token_counts(usage) if usage is not None else turn.calls
+        counts = _counts(index, turn)
         if counts is None:
             continue
         prompt, cached, completion = counts
@@ -247,18 +307,10 @@ def cache_reading(
                 }
         series.append(row)
         previous = turn
-    if latest_call is not None and (
-        not series or latest_call[0] >= series[-1]["turn_index"]
-    ):
-        index, latest = latest_call
-        if latest["duration_ms"] is None and len(turns[index].timing) == 1:
-            latest = turn_metrics(turns[index], turns[index].timing[0][1])
-    else:
-        latest = (
-            turn_metrics(
-                turns[series[-1]["turn_index"]], series[-1]["completion_tokens"]
-            )
-            if series
-            else metrics(None, None, 0, 0)
-        )
-    return series, latest
+    if not series:
+        return series, metrics(None, None, 0, 0)
+    last = series[-1]
+    index = last["turn_index"]
+    return series, _latest_perf(
+        index, turns[index], last["completion_tokens"], latest_call
+    )

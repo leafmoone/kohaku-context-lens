@@ -65,6 +65,7 @@ export function createLensStore(kt) {
     analysisError: "",
     lastUpdatedAt: 0,
     sessionCreatures: {},
+    sessionErrors: {},
     prefs: {
       warn_pct: DEFAULT_PREFS.warn_pct,
       critical_pct: DEFAULT_PREFS.critical_pct,
@@ -85,6 +86,8 @@ export function createLensStore(kt) {
   let handoffRequestKey = ""
   let turnEndTimer = null
   let workScope = null
+  let inflightAnalysis = null
+  const sessionCreaturesSeq = new Map()
   const queuedBadgeSessions = new Set()
   const inflightBadgeSessions = new Map()
 
@@ -166,6 +169,23 @@ export function createLensStore(kt) {
       const data = resp && resp.data ? resp.data : {}
       state.targets.live_sessions = Array.isArray(data.live_sessions) ? data.live_sessions : []
       state.targets.saved_sessions = Array.isArray(data.saved_sessions) ? data.saved_sessions : []
+      const activeLiveIds = new Set(
+        state.targets.live_sessions
+          .map((item) => (item && item.session_id ? String(item.session_id) : ""))
+          .filter(Boolean),
+      )
+      for (const sid of Object.keys(state.sessionCreatures)) {
+        if (!activeLiveIds.has(sid)) {
+          delete state.sessionCreatures[sid]
+          delete state.sessionErrors[sid]
+          sessionCreaturesSeq.delete(sid)
+        }
+      }
+      for (const sid of Object.keys(state.sessionErrors)) {
+        if (!activeLiveIds.has(sid)) {
+          delete state.sessionErrors[sid]
+        }
+      }
       return state.targets
     } catch (err) {
       if (!disposed) {
@@ -177,9 +197,20 @@ export function createLensStore(kt) {
     }
   }
 
+  function commitSessionCreatures(sessionId, creatures) {
+    const sid = String(sessionId || "").trim()
+    if (!sid) return
+    const nextSeq = (sessionCreaturesSeq.get(sid) || 0) + 1
+    sessionCreaturesSeq.set(sid, nextSeq)
+    state.sessionCreatures[sid] = Array.isArray(creatures) ? creatures : []
+    delete state.sessionErrors[sid]
+  }
+
   async function fetchAnalysis(query) {
     if (disposed || !kt || !kt.api) return null
+    const mine = ++analysisGeneration
     if (!query) {
+      inflightAnalysis = null
       lastQueryKey = ""
       state.analysis = null
       state.analysisError = ""
@@ -188,8 +219,10 @@ export function createLensStore(kt) {
       return null
     }
 
-    const mine = ++analysisGeneration
     const targetKey = buildTargetKey(query)
+    if (inflightAnalysis && inflightAnalysis.key === targetKey) {
+      return inflightAnalysis.promise
+    }
     if (lastQueryKey && lastQueryKey !== targetKey) {
       state.analysis = null
     }
@@ -198,41 +231,65 @@ export function createLensStore(kt) {
     state.analysisLoading = true
     state.analysisError = ""
 
-    try {
-      const resp = await kt.api.get("/analysis", { params: query })
-      if (disposed || mine !== analysisGeneration) return null
-      const data = resp && resp.data ? resp.data : null
-      state.analysis = data
-      state.lastUpdatedAt = Date.now()
-      if (data && data.target && data.target.source === "live" && data.target.session_id) {
-        state.sessionCreatures[data.target.session_id] = Array.isArray(data.creatures)
-          ? data.creatures
-          : []
+    const run = (async () => {
+      try {
+        const resp = await kt.api.get("/analysis", { params: query })
+        if (disposed || mine !== analysisGeneration) return null
+        const data = resp && resp.data ? resp.data : null
+        state.analysis = data
+        state.lastUpdatedAt = Date.now()
+        if (data && data.target && data.target.source === "live" && data.target.session_id) {
+          commitSessionCreatures(data.target.session_id, data.creatures)
+        }
+        return data
+      } catch (err) {
+        if (!disposed && mine === analysisGeneration) {
+          state.analysisError = extractApiError(err)
+        }
+        return null
+      } finally {
+        if (inflightAnalysis && inflightAnalysis.generation === mine) {
+          inflightAnalysis = null
+        }
+        if (!disposed && mine === analysisGeneration) {
+          state.analysisLoading = false
+        }
       }
-      return data
-    } catch (err) {
-      if (!disposed && mine === analysisGeneration) {
-        state.analysisError = extractApiError(err)
-      }
-      return null
-    } finally {
-      if (!disposed && mine === analysisGeneration) {
-        state.analysisLoading = false
-      }
-    }
+    })()
+
+    inflightAnalysis = { key: targetKey, generation: mine, promise: run }
+    return run
+  }
+
+  function fetchFreshAnalysis(query) {
+    inflightAnalysis = null
+    return fetchAnalysis(query)
   }
 
   async function runSessionSummaryFetch(sessionId) {
     if (disposed || !kt || !kt.api || !sessionId) return null
+    const mySeq = (sessionCreaturesSeq.get(sessionId) || 0) + 1
+    sessionCreaturesSeq.set(sessionId, mySeq)
     try {
       const resp = await kt.api.get("/analysis", { params: { session_id: String(sessionId) } })
       if (disposed) return null
       const data = resp && resp.data ? resp.data : null
-      if (data && Array.isArray(data.creatures)) {
+      if (data && Array.isArray(data.creatures) && sessionCreaturesSeq.get(sessionId) === mySeq) {
         state.sessionCreatures[sessionId] = data.creatures
+        delete state.sessionErrors[sessionId]
       }
       return data
-    } catch (_err) {
+    } catch (err) {
+      if (!disposed) {
+        const message = extractApiError(err)
+        if (sessionCreaturesSeq.get(sessionId) === mySeq) {
+          state.sessionErrors[sessionId] = message
+        }
+        console.warn("[kohaku-context-lens] session summary fetch failed", {
+          sessionId,
+          error: message,
+        })
+      }
       return null
     } finally {
       inflightBadgeSessions.delete(sessionId)
@@ -242,6 +299,10 @@ export function createLensStore(kt) {
   function requestSessionSummary(sessionId) {
     const sid = String(sessionId || "").trim()
     if (disposed || !sid) return Promise.resolve(null)
+    const liveKey = buildTargetKey(buildLiveQuery(sid, ""))
+    if (inflightAnalysis && inflightAnalysis.key === liveKey) {
+      return inflightAnalysis.promise
+    }
     if (inflightBadgeSessions.has(sid)) {
       return inflightBadgeSessions.get(sid)
     }
@@ -301,7 +362,7 @@ export function createLensStore(kt) {
 
   async function refreshActive() {
     const query = resolveActiveQuery()
-    const tasks = [fetchAnalysis(query)]
+    const tasks = [fetchFreshAnalysis(query)]
     if (state.inspectorActive) {
       tasks.push(fetchTargets())
     }
@@ -459,7 +520,7 @@ export function createLensStore(kt) {
               turnEndTimer = null
               if (disposed) return
               if (state.followActive || (state.pinnedTarget && state.pinnedTarget.session_id === next.sessionId)) {
-                void fetchAnalysis(resolveActiveQuery())
+                void fetchFreshAnalysis(resolveActiveQuery())
               } else if (state.sessionCreatures[next.sessionId]) {
                 void requestSessionSummary(next.sessionId)
               }
@@ -473,6 +534,9 @@ export function createLensStore(kt) {
 
   function dispose() {
     disposed = true
+    analysisGeneration += 1
+    handoffGeneration += 1
+    inflightAnalysis = null
     if (turnEndTimer !== null) {
       clearTimeout(turnEndTimer)
       turnEndTimer = null
@@ -481,6 +545,7 @@ export function createLensStore(kt) {
       workScope.stop()
       workScope = null
     }
+    sessionCreaturesSeq.clear()
     queuedBadgeSessions.clear()
     inflightBadgeSessions.clear()
   }

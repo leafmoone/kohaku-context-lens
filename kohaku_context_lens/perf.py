@@ -4,6 +4,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+from weakref import WeakSet
 
 from kohakuterrarium.llm.codex.provider import CodexOAuthProvider
 from kohakuterrarium.modules.output.base import BaseOutputModule
@@ -80,10 +81,12 @@ class _PerfTap(BaseOutputModule):
     def __init__(self, agent: "Agent") -> None:
         super().__init__()
         self.agent = agent
+        self._router = agent.output_router
         self.t_start: float | None = None
         self.t_first: float | None = None
         self.samples: deque[PerfSample] = deque(maxlen=256)
         self._sink: SessionOutput | None = None
+        self._binding: tuple[SessionStore | None, str] | None = None
         self._restore_codex: Callable[[], None] | None = None
 
     def _session_output(self) -> SessionOutput | None:
@@ -91,6 +94,39 @@ class _PerfTap(BaseOutputModule):
         if not isinstance(output, SessionOutput):
             output = getattr(self.agent, "_session_output", None)
         return output if isinstance(output, SessionOutput) else None
+
+    def sync_binding(self) -> bool:
+        sink = self._session_output()
+        key = (
+            (sink._store, sink._event_key_prefix)
+            if sink
+            else (None, self.agent.config.name)
+        )
+        if self._binding == key:
+            return False
+        if self._binding and self._binding[0] is not None and key[0] is None:
+            self.dispose()
+            return True
+        self._binding = key
+        self.samples.clear()
+        self.t_start = self.t_first = None
+        self._sink = sink
+        self._stop_codex()
+        return True
+
+    def dispose(self) -> None:
+        self._stop_codex()
+        router = self._router
+        router.remove_secondary(self)
+        if getattr(router, "_context_lens_perf", None) is self:
+            delattr(router, "_context_lens_perf")
+        self.samples.clear()
+        self.t_start = self.t_first = None
+        self._binding = self._sink = None
+        _OWNED.discard(self)
+
+    async def stop(self) -> None:
+        self.dispose()
 
     def _stop_codex(self) -> None:
         if self._restore_codex is not None:
@@ -105,7 +141,7 @@ class _PerfTap(BaseOutputModule):
         consume = llm._process_stream_event
         instance_handler = vars(llm).get("_process_stream_event")
 
-        def observe(event, *args):
+        def observe(event, *args, **kwargs):
             if getattr(event, "type", "") in (
                 "response.output_text.delta",
                 "response.function_call_arguments.delta",
@@ -113,7 +149,7 @@ class _PerfTap(BaseOutputModule):
                 "response.reasoning_text.delta",
             ) and getattr(event, "delta", None):
                 self._first()
-            return consume(event, *args)
+            return consume(event, *args, **kwargs)
 
         def restore() -> None:
             if llm._process_stream_event is not observe:
@@ -128,6 +164,9 @@ class _PerfTap(BaseOutputModule):
         self._restore_codex = restore
 
     async def emit(self, event: OutputEvent) -> None:
+        self.sync_binding()
+        if self._binding is None:
+            return
         if event.type == "assistant_round_start":
             self.t_start, self.t_first = time.monotonic(), None
             self._sink = self._session_output()
@@ -163,6 +202,7 @@ class _PerfTap(BaseOutputModule):
     def on_activity_with_metadata(
         self, activity_type: str, detail: str, metadata: Row
     ) -> None:
+        self.sync_binding()
         if activity_type in ("reasoning", "thinking"):
             self._first()
         if activity_type != "token_usage" or self.t_start is None:
@@ -200,6 +240,14 @@ class _PerfTap(BaseOutputModule):
             )
 
 
+_OWNED: WeakSet[_PerfTap] = WeakSet()
+
+
+def dispose_perf_taps() -> None:
+    for tap in tuple(_OWNED):
+        tap.dispose()
+
+
 def ensure_perf_taps(service: LocalTerrariumService) -> None:
     for creature in service.engine.list_creatures():
         agent = creature.agent
@@ -208,8 +256,16 @@ def ensure_perf_taps(service: LocalTerrariumService) -> None:
             tap = _PerfTap(agent)
             router.add_secondary(tap)
             router._context_lens_perf = tap
+            _OWNED.add(tap)
 
 
-def latest_live_sample(agent: "Agent") -> PerfSample | None:
+def latest_live_sample(
+    agent: "Agent", store: SessionStore | None, namespace: str
+) -> PerfSample | None:
     tap = getattr(getattr(agent, "output_router", None), "_context_lens_perf", None)
-    return tap.samples[-1] if isinstance(tap, _PerfTap) and tap.samples else None
+    if not isinstance(tap, _PerfTap) or tap not in _OWNED:
+        return None
+    tap.sync_binding()
+    return (
+        tap.samples[-1] if tap._binding == (store, namespace) and tap.samples else None
+    )

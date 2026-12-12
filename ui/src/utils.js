@@ -258,3 +258,19 @@ export function extractApiError(err) {
   }
   return status ? `HTTP ${status}: ${message}` : message
 }
+
+/**
+ * Compute the maximum numeric value produced by getValue(item, index) using a
+ * flat loop so large histories never hit call-stack limits from spread args.
+ */
+export function findMaxNumber(items, getValue, minFloor) {
+  let max = minFloor
+  if (!Array.isArray(items)) return max
+  for (let i = 0; i < items.length; i += 1) {
+    const val = getValue(items[i], i)
+    if (typeof val === "number" && Number.isFinite(val) && val > max) {
+      max = val
+    }
+  }
+  return max
+}

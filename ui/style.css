@@ -923,6 +923,23 @@ html.dark .kcl-btn--primary {
   gap: 12px;
 }
 
+.kcl-table-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  font-size: 11px;
+  color: var(--kcl-text-muted);
+}
+
+.kcl-table-pager__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .kcl-drops-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));

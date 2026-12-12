@@ -44,7 +44,14 @@ from .anatomy import (
     text_value,
     turn_index,
 )
-from .cache import cache_reading, event_kind, hit_rate, timestamp, token_counts
+from .cache import (
+    cache_reading,
+    event_kind,
+    hit_rate,
+    timestamp,
+    token_counts,
+    usage_summary,
+)
 from .handoff import Peer, packet
 from .models import (
     Analysis,
@@ -70,12 +77,13 @@ class Usage:
     cache_turns: list[CacheTurn]
     llm_name: str | None
     perf: PerfMetrics
+    branch_selected: bool
 
 
 _CONTEXT_SELECTOR = re.compile(
     r"(?:@|,)context\s*=\s*([1-9][0-9]{0,8})\s*([km])(?=,|\s|$)", re.IGNORECASE
 )
-_NO_USAGE = Usage(None, None, [], [], None, metrics(None, None, 0, 0))
+_NO_USAGE = Usage(None, None, [], [], None, metrics(None, None, 0, 0), False)
 type AnalysisRow = tuple[CreatureTarget, Context, Anatomy, list[CacheTurn]]
 
 
@@ -314,8 +322,6 @@ def usage_for(
 ) -> Usage:
     state = store.load_token_usage(namespace)
     rollups = store.list_turn_rollups(namespace)
-    prompt, cached, _ = token_counts(rollups[-1]) if rollups else (0, 0, 0)
-    ratio = hit_rate(prompt, cached)
     last_prompt = positive_int(state.get("last_prompt_tokens"))
     explicit_branch = stored_branch_view(store, namespace)
     raw_events = event_rows(store, namespace)
@@ -323,7 +329,8 @@ def usage_for(
     latest_call = next(
         (row for row in reversed(events) if event_kind(row) == "token_usage"), {}
     )
-    if "last_prompt_tokens" not in state:
+    branch_selected = bool(explicit_branch or branch_view)
+    if branch_selected or "last_prompt_tokens" not in state:
         last_prompt = positive_int(
             latest_call.get("prompt_tokens", latest_call.get("tokens_in"))
         )
@@ -334,27 +341,55 @@ def usage_for(
         for row in raw_events
         if event_kind(row) == "turn_token_usage"
     }
+    sibling_turns = {
+        turn_index(row)
+        for row in raw_events
+        if event_kind(row) == "token_usage" and row.get("event_id") not in chosen_ids
+    }
     comparable = [
         row
         for row in rollups
-        if turn_index(row) not in latest_totals
-        or latest_totals[turn_index(row)] in chosen_ids
+        if (
+            turn_index(row) not in sibling_turns
+            and turn_index(row) not in latest_totals
+        )
+        or (
+            turn_index(row) in latest_totals
+            and latest_totals[turn_index(row)] in chosen_ids
+        )
     ]
     samples = {row["event_id"]: row for row in store.state.get(perf_key(namespace), [])}
-    series, perf = cache_reading(comparable, events, samples)
-    if detail or ratio is None or explicit_branch:
-        if series:
-            ratio = series[-1]["hit_rate"]
-        else:
-            prompt, cached, _ = token_counts(latest_call)
-            ratio = hit_rate(prompt, cached)
+    if detail:
+        series, perf = cache_reading(comparable, events, samples)
+        ratio = (
+            series[-1]["hit_rate"]
+            if series
+            else hit_rate(*token_counts(latest_call)[:2])
+        )
+    else:
+        series = []
+        ratio, perf = usage_summary(comparable, events, samples)
+    if branch_selected and not latest_call:
+        last_prompt = positive_int(
+            token_counts(
+                next(
+                    (
+                        row
+                        for row in reversed(events)
+                        if event_kind(row) == "turn_token_usage"
+                    ),
+                    comparable[-1] if comparable else {},
+                )
+            )[0]
+        )
     return Usage(
         last_prompt,
         ratio,
         events,
-        series if detail else [],
+        series,
         recorded_model(events),
         perf,
+        branch_selected,
     )
 
 
@@ -444,9 +479,12 @@ async def live_row(
         if store is not None
         else _NO_USAGE
     )
-    if not usage.events and (sample := latest_live_sample(agent)) is not None:
+    if (
+        not usage.events
+        and (sample := latest_live_sample(agent, store, target["agent"])) is not None
+    ):
         usage = replace(usage, perf=sample)
-    if known_ledger is not None:
+    if known_ledger is not None and not usage.branch_selected:
         usage = replace(usage, last_prompt=live_prompt)
     context = make_context(
         target["llm_name"],

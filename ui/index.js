@@ -13,16 +13,43 @@ import { CreatureGraphBadge } from "./src/CreatureGraphBadge.js"
 import { DockLensOverlay } from "./src/DockLensOverlay.js"
 import { disposeLensStore, initLensStore } from "./src/store.js"
 
-const LazyInspectorTab = defineAsyncComponent(() =>
-  import("./src/InspectorTab.js").then((mod) => mod.InspectorTab),
-)
-
-const LazySettingsView = defineAsyncComponent(() =>
-  import("./src/SettingsView.js").then((mod) => mod.SettingsView),
-)
+async function importUiModule(kt, relPath, relativeFallback) {
+  let url = ""
+  if (kt && typeof kt.assetUrl === "function") {
+    try {
+      url = kt.assetUrl(relPath)
+    } catch (_noToken) {
+      url = ""
+    }
+  }
+  if (!url) {
+    return relativeFallback()
+  }
+  try {
+    return await import(/* @vite-ignore */ url)
+  } catch (_first) {
+    if (typeof kt.freshAssetUrl !== "function") {
+      throw _first
+    }
+    const freshUrl = await kt.freshAssetUrl(relPath)
+    return import(/* @vite-ignore */ freshUrl)
+  }
+}
 
 export default defineExtension((kt) => {
   const store = initLensStore(kt)
+
+  const LazyInspectorTab = defineAsyncComponent(() =>
+    importUiModule(kt, "src/InspectorTab.js", () => import("./src/InspectorTab.js")).then(
+      (mod) => mod.InspectorTab,
+    ),
+  )
+
+  const LazySettingsView = defineAsyncComponent(() =>
+    importUiModule(kt, "src/SettingsView.js", () => import("./src/SettingsView.js")).then(
+      (mod) => mod.SettingsView,
+    ),
+  )
 
   kt.registerOverlay("stage", DockLensOverlay)
   kt.registerTab("inspector", LazyInspectorTab)

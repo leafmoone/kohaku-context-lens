@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
@@ -7,6 +8,7 @@ from kohakuterrarium.api.deps import get_service, resolve_request_session_dir
 from kohakuterrarium.terrarium import TerrariumService
 
 from .models import Analysis, HandoffResult, Targets
+from .perf import dispose_perf_taps
 from .sessions import (
     InvalidTarget,
     RemoteLiveUnsupported,
@@ -18,7 +20,16 @@ from .sessions import (
     list_targets,
 )
 
-router = APIRouter()
+
+@asynccontextmanager
+async def _lifespan(app):
+    try:
+        yield
+    finally:
+        dispose_perf_taps()
+
+
+router = APIRouter(lifespan=_lifespan)
 Service = Annotated[TerrariumService, Depends(get_service)]
 SessionDir = Annotated[Path, Depends(resolve_request_session_dir)]
 TargetQuery = Annotated[str | None, Query()]
