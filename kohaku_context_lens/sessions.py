@@ -314,6 +314,14 @@ def stored_branch_view(store: SessionStore, namespace: str) -> dict[int, int] | 
     return normalize_branch_view(store.state.get(branch_view_state_key(namespace)))
 
 
+def branch_events(
+    store: SessionStore, namespace: str, fallback: dict[int, int] | None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    view = stored_branch_view(store, namespace) or fallback
+    raw = event_rows(store, namespace)
+    return raw, selected_events(raw, view), bool(view)
+
+
 def usage_for(
     store: SessionStore,
     namespace: str,
@@ -323,13 +331,10 @@ def usage_for(
     state = store.load_token_usage(namespace)
     rollups = store.list_turn_rollups(namespace)
     last_prompt = positive_int(state.get("last_prompt_tokens"))
-    explicit_branch = stored_branch_view(store, namespace)
-    raw_events = event_rows(store, namespace)
-    events = selected_events(raw_events, explicit_branch or branch_view)
+    raw_events, events, branch_selected = branch_events(store, namespace, branch_view)
     latest_call = next(
         (row for row in reversed(events) if event_kind(row) == "token_usage"), {}
     )
-    branch_selected = bool(explicit_branch or branch_view)
     if branch_selected or "last_prompt_tokens" not in state:
         last_prompt = positive_int(
             latest_call.get("prompt_tokens", latest_call.get("tokens_in"))
@@ -808,10 +813,8 @@ async def handoff_saved(
 def handoff_events(
     store: SessionStore, namespace: str, branch_view: dict[int, int]
 ) -> list[dict[str, Any]]:
-    return selected_events(
-        event_rows(store, namespace),
-        stored_branch_view(store, namespace) or branch_view,
-    )
+    _, selected, _ = branch_events(store, namespace, branch_view)
+    return selected
 
 
 async def live_handoff_source(

@@ -957,6 +957,12 @@ html.dark .kcl-btn--primary {
   font-size: 11px;
 }
 
+.kcl-drop-events {
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
 .kcl-drop-card__top {
   display: flex;
   align-items: center;

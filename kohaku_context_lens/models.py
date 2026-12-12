@@ -101,10 +101,20 @@ DropReason = Literal[
 ]
 
 
+class ObservedEvent(TypedDict):
+    kind: str
+    reason: DropReason
+    event_id: int | None
+
+
 class CacheDrop(TypedDict):
     delta: float
     reason: DropReason
     event_id: int | None
+    before_rate: float
+    after_rate: float
+    gap_s: float | None
+    observed_events: list[ObservedEvent]
 
 
 class PerfMetrics(TypedDict):

@@ -208,8 +208,8 @@ export function createLensStore(kt) {
 
   async function fetchAnalysis(query) {
     if (disposed || !kt || !kt.api) return null
-    const mine = ++analysisGeneration
     if (!query) {
+      analysisGeneration += 1
       inflightAnalysis = null
       lastQueryKey = ""
       state.analysis = null
@@ -223,6 +223,7 @@ export function createLensStore(kt) {
     if (inflightAnalysis && inflightAnalysis.key === targetKey) {
       return inflightAnalysis.promise
     }
+    const mine = ++analysisGeneration
     if (lastQueryKey && lastQueryKey !== targetKey) {
       state.analysis = null
     }

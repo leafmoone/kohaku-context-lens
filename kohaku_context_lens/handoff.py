@@ -11,7 +11,12 @@ _COMPACT_PREFIX = "[Previous context summary (compact round "
 _COMPACT_ROUND = re.compile(r"\[Previous context summary \(compact round (\d+)\)\]")
 _COMPACT_EVENTS = {"compact_complete", "compact_replace", "compact_summary"}
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-_SUMMARY_HEADING = re.compile(r"^#{1,6}[ \t]+(.+)$")
+_SUMMARY_HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+(.+)$")
+_SECTION_NAMES = {
+    "next": re.compile(r"\b(?:blockers?|next|remaining|pending|todo|issues?|risks?)\b|下一步|待办|待辦|待处理|风险|風險|阻塞|阻碍|问题|問題"),
+    "progress": re.compile(r"\b(?:progress|decisions?|completed|done|outcomes?)\b|进度|進度|进展|已完成|决策|決策|成果"),
+    "goal": re.compile(r"\b(?:goals?|objectives?|tasks?)\b|目标|目標|任务|任務"),
+}
 _FENCE = re.compile(r"^[ \t]*(?:[-+*] )?(`{3,}|~{3,})(.*)$")
 _LIST = re.compile(r"^[-+*] ")
 _UI = re.compile(r"<ui(?:\s[^>]*)?>.*?</ui\s*>|<ui\b.*\Z", re.DOTALL | re.IGNORECASE)
@@ -60,16 +65,7 @@ def fence_delimiter(line: str, opened: str) -> str:
 
 def summary_part(label: str) -> str | None:
     label = label.casefold()
-    if any(word in label for word in ("blocker", "next step", "remaining", "pending")):
-        return "next"
-    if any(word in label for word in ("goal", "objective", "task")):
-        return "goal"
-    if any(
-        word in label
-        for word in ("progress", "decision", "completed", "work done", "outcome")
-    ):
-        return "progress"
-    return None
+    return next((key for key, pattern in _SECTION_NAMES.items() if pattern.search(label)), None)
 
 
 def summary_body(summary: str) -> str:
@@ -80,25 +76,31 @@ def summary_body(summary: str) -> str:
 def compact_sections(summary: str) -> tuple[list[str], list[str], list[str]]:
     summary = summary_body(summary)
     sections: dict[str, list[str]] = {"goal": [], "progress": [], "next": []}
-    part, body, fence, heading = "progress", [], "", ""
+    part, body, fence = "", [], ""
+    markdown = False
     for line in summary.splitlines():
         match = _SUMMARY_HEADING.match(line) if not fence else None
-        if match and (destination := summary_part(match[1])):
-            if block := "\n".join(body).strip():
-                sections[part].append(clip(block, 3200))
-            part, body, heading = destination, [], match[1].casefold()
-        else:
-            body.append(line.rstrip())
-            if (
-                "progress" in heading
-                and not fence
-                and ("[PENDING]" in line or "[IN PROGRESS]" in line)
-            ):
-                sections["next"].append(one_line(line.lstrip("- "), 200))
-            fence = fence_delimiter(line, fence)
+        if match or not (fence or markdown or _LIST.match(line)):
+            markdown = markdown or bool(match)
+            label, *inline = re.split(r"[:：]", match[1] if match else line, maxsplit=1)
+            label = label.strip(" *").casefold()
+            destination = summary_part(label) if match else next(
+                (key for key, pattern in _SECTION_NAMES.items() if pattern.fullmatch(label)), None
+            )
+            # A bare "Done" under "Progress" is content, not another heading.
+            if match or (destination and (inline or destination != part)):
+                if block := "\n".join(body).strip():
+                    sections[part or "progress"].append(block)
+                # Preserve an unfamiliar section by name, independent of the previous bucket.
+                part, body = (destination, inline) if destination else ("progress", [line])
+                continue
+        body.append(line.rstrip())
+        if part == "progress" and not fence and ("[PENDING]" in line or "[IN PROGRESS]" in line):
+            sections["next"].append(one_line(line.lstrip("- "), 200))
+        fence = fence_delimiter(line, fence)
     if block := "\n".join(body).strip():
-        sections[part].append(clip(block, 3200))
-    return sections["goal"][:2], sections["progress"][:3], sections["next"][:2]
+        sections[part or "progress"].append(block)
+    return sections["goal"], sections["progress"], sections["next"]
 
 
 def bullets(entries: Sequence[str]) -> str:
@@ -111,6 +113,8 @@ def bullets(entries: Sequence[str]) -> str:
             next_fence = fence_delimiter(line, fence)
             if fence:
                 output.append(padding + line if line else "")
+            elif not index and _SUMMARY_HEADING.match(line) and output:
+                output.append("  " + line)
             elif _LIST.match(line):
                 output.append("- " + line[2:])
                 padding = closing_indent = "  "

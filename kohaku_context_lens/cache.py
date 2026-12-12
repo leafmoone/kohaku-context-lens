@@ -136,10 +136,6 @@ def usage_summary(
     return hit_rate(*counts[:2]), _latest_perf(last, turn, counts[2], latest_call)
 
 
-def cache_series(rollups: Sequence[Row], events: Sequence[Row]) -> list[CacheTurn]:
-    return cache_reading(rollups, events, {})[0]
-
-
 def _counts(index: int, turn: Turn) -> tuple[int, int, int] | None:
     if index == 0 and turn.calls is not None:
         return turn.calls
@@ -294,7 +290,8 @@ def cache_reading(
                 compact = compact or next(
                     (m for m in reversed(between) if m.reason == "compaction"), None
                 )
-                idle = end is not None and start is not None and start - end >= 300.0
+                gap = start - end if start is not None and end is not None else None
+                idle = gap is not None and gap >= 300.0
                 evidence = compact or (between[-1] if between and not idle else None)
                 row["drop"] = {
                     "delta": delta,
@@ -304,6 +301,14 @@ def cache_reading(
                     if idle
                     else "unknown",
                     "event_id": evidence.event_id if evidence else None,
+                    "before_rate": prior_rate,
+                    "after_rate": rate,
+                    "gap_s": round(gap, 2) if gap is not None else None,
+                    # These observations co-occur with the drop; they do not establish causation.
+                    "observed_events": [
+                        {"kind": m.kind, "reason": m.reason, "event_id": m.event_id}
+                        for m in between
+                    ],
                 }
         series.append(row)
         previous = turn
