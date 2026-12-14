@@ -2,11 +2,13 @@ import asyncio
 import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from stat import S_ISREG
+from threading import Lock
 from typing import Any
+from weakref import ref
 
 from kohakuterrarium.core.compact.manager import CompactConfig
 from kohakuterrarium.core.conversation.continuation import (
@@ -23,7 +25,6 @@ from kohakuterrarium.session.store import SessionStore
 from kohakuterrarium.session.store.events.discovery import discover_agents
 from kohakuterrarium.session.vault.io import (
     key_text,
-    read_prefix,
     read_values,
     scan_keys,
 )
@@ -51,6 +52,13 @@ from .cache import (
     timestamp,
     token_counts,
     usage_summary,
+)
+from .event_projection import (
+    Segment,
+    event_stream,
+    extend_segments,
+    select_segments,
+    summary_tail,
 )
 from .handoff import Peer, packet
 from .models import (
@@ -191,7 +199,13 @@ def saved_agents(store: SessionStore) -> list[str]:
     ]
     if len(names) == 1:
         return names
-    discovered = discover_agents(map(key_text, scan_keys(store.events)))
+    # SessionStore already restored these namespaces from the physical event keys.
+    sequences = getattr(store, "_event_seq", None)
+    discovered = discover_agents(
+        (f"{name}:e" for name in sequences)
+        if sequences is not None and (names or store._readonly)
+        else map(key_text, scan_keys(store.events))
+    )
     stored = list(map(key_text, scan_keys(store.conversation)))
     members = saved_members(store)
     if not names:
@@ -276,14 +290,7 @@ def context_override(llm_name: str | None) -> int | None:
 
 
 def event_rows(store: SessionStore, namespace: str) -> list[dict[str, Any]]:
-    # get_events() flushes the live writer. The vault reader logs unreadable rows.
-    return [
-        row
-        for key, row in read_prefix(
-            store.events, f"{namespace}:e", what="context lens event"
-        )
-        if key_text(key).rsplit(":e", 1)[0] == namespace
-    ]
+    return list(event_stream(store, namespace))
 
 
 def selected_events(
@@ -314,12 +321,25 @@ def stored_branch_view(store: SessionStore, namespace: str) -> dict[int, int] | 
     return normalize_branch_view(store.state.get(branch_view_state_key(namespace)))
 
 
-def branch_events(
-    store: SessionStore, namespace: str, fallback: dict[int, int] | None
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
-    view = stored_branch_view(store, namespace) or fallback
-    raw = event_rows(store, namespace)
-    return raw, selected_events(raw, view), bool(view)
+@dataclass(slots=True)
+class _EventIndex:
+    lock: Lock = field(default_factory=Lock)
+    segments: list[Segment] = field(default_factory=list)
+    cursor: int = -1
+    maximum: int = -1
+    revision: tuple = ()
+    partial: bool = False
+    results: dict[bool, Usage] = field(default_factory=dict)
+
+
+@lru_cache(maxsize=64)
+def _event_index(owner: object, namespace: str, epoch: int) -> _EventIndex:
+    return _EventIndex()
+
+
+def _file_version(path: Path) -> tuple[Path, int, int]:
+    info = path.stat()
+    return path, info.st_mtime_ns, info.st_size
 
 
 def usage_for(
@@ -328,10 +348,98 @@ def usage_for(
     detail: bool,
     branch_view: dict[int, int] | None,
 ) -> Usage:
-    state = store.load_token_usage(namespace)
-    rollups = store.list_turn_rollups(namespace)
+    return _indexed_usage(store, namespace, detail, branch_view, None)
+
+
+def _indexed_usage(
+    store: SessionStore,
+    namespace: str,
+    detail: bool,
+    branch_view: dict[int, int] | None,
+    configured_model: str | None,
+) -> Usage:
+    # A live writer owns its append cursor; never pin it in the cache or flush it.
+    owner = _file_version(Path(store.path)) if store._readonly else ref(store)
+    index = _event_index(owner, namespace, store._branch_maxima.invalidation_epoch)
+    with index.lock:
+        sequences = getattr(store, "_event_seq", None)
+        stop = sequences.get(namespace, 0) if sequences is not None else None
+        maximum = (
+            store._global_event_id if store._readonly else store.max_event_id(namespace)
+        )
+        view = stored_branch_view(store, namespace) or branch_view
+        state = store.load_token_usage(namespace)
+        rollups = store.list_turn_rollups(namespace)
+        perf = store.state.get(perf_key(namespace), [])
+        revision = (dict(view or {}), state, rollups, perf)
+        reset = (
+            stop is None
+            or stop < index.cursor
+            or (maximum is not None and maximum < index.maximum)
+        )
+        # A suffix cannot supply older model records or detail for a newly selected member.
+        summary = not detail and bool(configured_model)
+        refresh = reset or stop != index.cursor or revision != index.revision
+        if index.partial and not summary:
+            refresh = True
+        if refresh:
+            tail = None
+            if (
+                summary
+                and not reset
+                and (index.cursor < 0 or index.partial)
+                and stop is not None
+                and view
+                and rollups
+            ):
+                tail = summary_tail(
+                    store,
+                    namespace,
+                    index.segments,
+                    index.cursor,
+                    stop,
+                    view,
+                    rollups[-1],
+                )
+            if tail is not None:
+                index.segments = tail
+            elif reset or index.partial or stop != index.cursor:
+                start = -1 if reset or index.partial else index.cursor
+                index.segments = extend_segments(
+                    store, namespace, index.segments, start, stop
+                )
+            index.partial = tail is not None
+            index.cursor = stop if stop is not None else -1
+            index.revision = revision
+            index.results.clear()
+        index.maximum = maximum if maximum is not None else -1
+        if detail not in index.results:
+            if index.partial:
+                raw = events = index.segments[0].rows
+            else:
+                raw, events = select_segments(index.segments, view)
+            index.results[detail] = _usage(
+                raw,
+                events,
+                bool(view),
+                detail,
+                state,
+                rollups,
+                {row["event_id"]: row for row in perf},
+            )
+        return index.results[detail]
+
+
+def _usage(
+    raw_events: list[dict],
+    events: list[dict],
+    branch_selected: bool,
+    detail: bool,
+    state: Row,
+    rollups: list[dict],
+    samples: dict[int, Row],
+) -> Usage:
     last_prompt = positive_int(state.get("last_prompt_tokens"))
-    raw_events, events, branch_selected = branch_events(store, namespace, branch_view)
     latest_call = next(
         (row for row in reversed(events) if event_kind(row) == "token_usage"), {}
     )
@@ -363,7 +471,6 @@ def usage_for(
             and latest_totals[turn_index(row)] in chosen_ids
         )
     ]
-    samples = {row["event_id"]: row for row in store.state.get(perf_key(namespace), [])}
     if detail:
         series, perf = cache_reading(comparable, events, samples)
         ratio = (
@@ -475,11 +582,12 @@ async def live_row(
     store = live_store(service, creature)
     usage = (
         await store.run(
-            usage_for,
+            _indexed_usage,
             store,
             target["agent"],
             selected,
             live_branch_path(agent),
+            target["llm_name"],
         )
         if store is not None
         else _NO_USAGE
@@ -575,12 +683,15 @@ def saved_row(
 ) -> AnalysisRow:
     config = row_value(member.get("config_snapshot"))
     snapshot = store.load_conversation(agent)
-    usage = usage_for(store, agent, selected, None)
+    model = config_model(config)
+    usage = _indexed_usage(store, agent, selected, None, model)
     basis: Basis = "saved_snapshot"
     if snapshot is None:
-        snapshot = replay_conversation(usage.events, include_metadata=True)
+        snapshot = replay_conversation(
+            handoff_events(store, agent, {}), include_metadata=True
+        )
         basis = "event_replay"
-    llm_name = config_model(config) or usage.llm_name
+    llm_name = model or usage.llm_name
     compact = row_value(config.get("compact"))
     enabled = compact.get("enabled")
     compact_max = positive_int(compact.get("max_tokens"))
@@ -661,7 +772,7 @@ def saved_ref(saved_name: str, agent: str) -> Target:
     }
 
 
-def saved_result(store: SessionStore, saved_name: str, agent: str | None) -> Analysis:
+def _saved_result(store: SessionStore, saved_name: str, agent: str | None) -> Analysis:
     names, selected, members = select_saved(store, agent)
     has_privileged = any(
         member.get("is_privileged") is True for member in members.values()
@@ -694,6 +805,47 @@ def saved_result(store: SessionStore, saved_name: str, agent: str | None) -> Ana
     return result
 
 
+@dataclass(slots=True)
+class _ArchivedResult:
+    lock: Lock = field(default_factory=Lock)
+    analysis: Analysis | None = None
+
+
+@lru_cache(maxsize=64)
+def _archive(
+    version: tuple[Path, int, int], saved_name: str, agent: str | None
+) -> _ArchivedResult:
+    return _ArchivedResult()
+
+
+def _archived_result(
+    path: Path, saved_name: str, agent: str | None, store: SessionStore | None
+) -> Analysis:
+    slot = _archive(_file_version(path), saved_name, agent)
+    with slot.lock:
+        if slot.analysis is None:
+            slot.analysis = (
+                _saved_result(store, saved_name, agent)
+                if store is not None
+                else read_saved(
+                    path, lambda reader: _saved_result(reader, saved_name, agent)
+                )
+            )
+        return slot.analysis
+
+
+def saved_result(store: SessionStore, saved_name: str, agent: str | None) -> Analysis:
+    if store._readonly:
+        return _archived_result(Path(store.path), saved_name, agent, store)
+    return _saved_result(store, saved_name, agent)
+
+
+def clear_analysis_cache() -> None:
+    _archive.cache_clear()
+    _event_index.cache_clear()
+    _cached_saved_agents.cache_clear()
+
+
 async def with_saved[T](
     service: TerrariumService,
     session_dir: Path,
@@ -713,12 +865,11 @@ async def analyze_saved(
     saved_name: str,
     agent: str | None,
 ) -> Analysis:
-    return await with_saved(
-        service,
-        session_dir,
-        saved_name,
-        lambda store: saved_result(store, saved_name, agent),
-    )
+    path = await asyncio.to_thread(normalized_saved_path, session_dir, saved_name)
+    store = attached_stores(service).get(path)
+    if store is not None:
+        return await store.run(saved_result, store, saved_name, agent)
+    return await asyncio.to_thread(_archived_result, path, saved_name, agent, None)
 
 
 def recent_channels(store: SessionStore) -> list[tuple[str, Row]]:
@@ -813,8 +964,8 @@ async def handoff_saved(
 def handoff_events(
     store: SessionStore, namespace: str, branch_view: dict[int, int]
 ) -> list[dict[str, Any]]:
-    _, selected, _ = branch_events(store, namespace, branch_view)
-    return selected
+    view = stored_branch_view(store, namespace) or branch_view
+    return selected_events(event_rows(store, namespace), view)
 
 
 async def live_handoff_source(

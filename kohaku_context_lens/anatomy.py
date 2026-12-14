@@ -210,6 +210,13 @@ def preview_line(text: str) -> str:
     return " ".join(words)
 
 
+def tool_target(args: Row) -> tuple[str | None, str | None]:
+    path = next(
+        (value for key in _PATH_KEYS if (value := text_value(args.get(key)))), None
+    )
+    return path, text_value(args.get("command") or args.get("cmd"))
+
+
 def output_row(
     message: Row,
     identity: str | None,
@@ -220,10 +227,7 @@ def output_row(
 ) -> ToolOutput:
     call = calls.get(identity) if identity is not None else None
     args = argument_map(call.arguments) if call is not None else {}
-    path = next(
-        (value for key in _PATH_KEYS if (value := text_value(args.get(key)))), None
-    )
-    command = text_value(args.get("command") or args.get("cmd"))
+    path, command = tool_target(args)
     preview = preview_line(text)
     if command is not None and path is None:
         preview = preview_line(f"{preview_line(command)} — {preview}")

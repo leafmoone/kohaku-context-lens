@@ -15,6 +15,7 @@ from .sessions import (
     TargetNotFound,
     analyze_live,
     analyze_saved,
+    clear_analysis_cache,
     handoff_live,
     handoff_saved,
     list_targets,
@@ -27,6 +28,7 @@ async def _lifespan(app):
         yield
     finally:
         dispose_perf_taps()
+        clear_analysis_cache()
 
 
 router = APIRouter(lifespan=_lifespan)
