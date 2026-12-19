@@ -15,7 +15,7 @@ Open the **Context Lens** tab to compare creatures or filter and select a saved 
 - **Compaction risk radar:** See when context approaches the model window or compaction threshold, and get a model-based signature-chain warning when compaction is not explicitly disabled.
 - **One-click Markdown handoff:** Select a live local creature or saved `.kohakutr` session and click **Generate Handoff** to extract the goal, decisions, files touched, recent channel activity, and blockers or next steps (supporting both English and Chinese section headings without truncating extracted items). The packet helps start a fresh session and is generated deterministically from the recorded context, without a model call.
 
-Token estimates exclude unrecorded prompt injections, provider framing, and image or file token costs. Unavailable context limits and hit rates are not shown as zero.
+Repeated inspections of large live sessions and read-only `.kohakutr` archives use incremental event projection, branch-segment compaction, and a bounded analysis cache so refreshes avoid re-scanning unchanged history. Token estimates exclude unrecorded prompt injections, provider framing, and image or file token costs. Unavailable context limits and hit rates are not shown as zero.
 
 ## License
 
