@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import Any
 
+from kohakuterrarium.llm.cost import COST_FIELDS
 from kohakuterrarium.session.history.replay import select_live_event_ids
 from kohakuterrarium.session.store import SessionStore
 from kohakuterrarium.session.store.records.snapshot import branch_path
@@ -15,6 +16,8 @@ from .cache import _MARKERS, event_kind, timestamp, token_counts
 
 _MODEL = ("llm_name", "llm", "provider", "model")
 _TOKENS = (
+    *COST_FIELDS,
+    "cache_write_tokens",
     "prompt_tokens",
     "completion_tokens",
     "cached_tokens",

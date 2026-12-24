@@ -35,10 +35,12 @@ from kohakuterrarium.studio.persistence.viewer.paths import (
 from kohakuterrarium.studio.sessions.registry import get_session_meta, get_session_store
 from kohakuterrarium.terrarium import LocalTerrariumService, TerrariumService
 from kohakuterrarium.terrarium.creature.host import Creature
+from kohakuterrarium.terrarium.creature.naming import record_key
 
 from .anatomy import (
     Row,
     analyze_messages,
+    cost_summary,
     risk_flags,
     row_value,
     signature_fragile,
@@ -67,6 +69,7 @@ from .models import (
     Basis,
     CacheTurn,
     Context,
+    CostSummary,
     CreatureSummary,
     CreatureTarget,
     HandoffResult,
@@ -86,13 +89,14 @@ class Usage:
     llm_name: str | None
     perf: PerfMetrics
     branch_selected: bool
+    cost_summary: CostSummary | None
 
 
 _CONTEXT_SELECTOR = re.compile(
     r"(?:@|,)context\s*=\s*([1-9][0-9]{0,8})\s*([km])(?=,|\s|$)", re.IGNORECASE
 )
-_NO_USAGE = Usage(None, None, [], [], None, metrics(None, None, 0, 0), False)
-type AnalysisRow = tuple[CreatureTarget, Context, Anatomy, list[CacheTurn]]
+_NO_USAGE = Usage(None, None, [], [], None, metrics(None, None, 0, 0), False, None)
+type AnalysisRow = tuple[CreatureTarget, Context, Anatomy, Usage]
 
 
 class TargetNotFound(LookupError):
@@ -129,7 +133,7 @@ def live_target(creature: Creature, is_root: bool) -> CreatureTarget:
     agent = creature.agent
     return {
         "creature_id": creature.creature_id,
-        "agent": agent.config.name,
+        "agent": record_key(creature),
         "is_root": is_root,
         "llm_name": agent.llm_identifier()
         or text_value(getattr(agent.llm, "model", None)),
@@ -197,6 +201,7 @@ def saved_agents(store: SessionStore) -> list[str]:
         for name in (store.meta.get("agents") or [])
         if isinstance(name, str) and name
     ]
+    names = store.joined.agents(names)
     if len(names) == 1:
         return names
     # SessionStore already restored these namespaces from the physical event keys.
@@ -209,7 +214,7 @@ def saved_agents(store: SessionStore) -> list[str]:
     stored = list(map(key_text, scan_keys(store.conversation)))
     members = saved_members(store)
     if not names:
-        names = list(dict.fromkeys(discovered + stored))
+        names = store.joined.agents(discovered + stored)
     else:
         active = set(discovered) | members.keys()
         nonempty = [
@@ -342,15 +347,6 @@ def _file_version(path: Path) -> tuple[Path, int, int]:
     return path, info.st_mtime_ns, info.st_size
 
 
-def usage_for(
-    store: SessionStore,
-    namespace: str,
-    detail: bool,
-    branch_view: dict[int, int] | None,
-) -> Usage:
-    return _indexed_usage(store, namespace, detail, branch_view, None)
-
-
 def _indexed_usage(
     store: SessionStore,
     namespace: str,
@@ -371,7 +367,7 @@ def _indexed_usage(
         state = store.load_token_usage(namespace)
         rollups = store.list_turn_rollups(namespace)
         perf = store.state.get(perf_key(namespace), [])
-        revision = (dict(view or {}), state, rollups, perf)
+        revision = (dict(view or {}), state, rollups, perf, configured_model)
         reset = (
             stop is None
             or stop < index.cursor
@@ -426,6 +422,7 @@ def _indexed_usage(
                 state,
                 rollups,
                 {row["event_id"]: row for row in perf},
+                configured_model,
             )
         return index.results[detail]
 
@@ -438,6 +435,7 @@ def _usage(
     state: Row,
     rollups: list[dict],
     samples: dict[int, Row],
+    configured_model: str | None,
 ) -> Usage:
     last_prompt = positive_int(state.get("last_prompt_tokens"))
     latest_call = next(
@@ -471,8 +469,27 @@ def _usage(
             and latest_totals[turn_index(row)] in chosen_ids
         )
     ]
+    model = recorded_model(events)
+    costs = None
     if detail:
         series, perf = cache_reading(comparable, events, samples)
+        totals: dict[int, Row] = {}
+        calls: dict[int, list[tuple[Row, str]]] = {}
+        selector = configured_model or model or ''
+        trigger = 1 if not comparable and not any(turn_index(e) for e in events) else 0
+        for event in events:
+            kind = event_kind(event)
+            if kind in ('session_info', 'llm_call', 'token_usage'):
+                selector = recorded_model([event]) or selector
+            index = turn_index(event) or trigger
+            if kind == 'turn_token_usage':
+                totals[index] = event
+                if trigger:
+                    trigger += 1
+            elif kind == 'token_usage':
+                calls.setdefault(index, []).append((event, selector))
+        totals.update((row['turn_index'], row) for row in comparable if row.get('cost_usd') is not None)
+        series, costs = cost_summary(series, totals, calls, state, branch_selected, selector)
         ratio = (
             series[-1]["hit_rate"]
             if series
@@ -499,9 +516,10 @@ def _usage(
         ratio,
         events,
         series,
-        recorded_model(events),
+        model,
         perf,
         branch_selected,
+        costs,
     )
 
 
@@ -545,7 +563,7 @@ def result_for(
     index: int,
     rows: list[AnalysisRow],
 ) -> Analysis:
-    _, context, anatomy, turns = rows[index]
+    _, context, anatomy, usage = rows[index]
     return {
         "target": target,
         "creatures": [
@@ -554,7 +572,8 @@ def result_for(
         ],
         "context": context,
         "anatomy": anatomy,
-        "cache_turns": turns,
+        "cache_turns": usage.cache_turns,
+        "cost_summary": usage.cost_summary,
         "risk_flags": risk_flags(context, anatomy["estimated_tokens"]),
     }
 
@@ -612,7 +631,7 @@ async def live_row(
     anatomy = await asyncio.to_thread(
         analyze_messages, messages, "live_context", usage.events, selected
     )
-    return target, context, anatomy, usage.cache_turns
+    return target, context, anatomy, usage
 
 
 def live_store(
@@ -654,7 +673,7 @@ def live_ref(session_id: str, member: Creature) -> Target:
         "session_id": session_id,
         "creature_id": member.creature_id,
         "saved_name": None,
-        "agent": member.agent.config.name,
+        "agent": record_key(member),
     }
 
 
@@ -713,7 +732,7 @@ def saved_row(
         },
         context,
         analyze_messages(snapshot, basis, usage.events, selected),
-        usage.cache_turns,
+        usage,
     )
 
 
@@ -730,7 +749,7 @@ def config_model(config: Row) -> str | None:
 def saved_members(store: SessionStore) -> dict[str, dict[str, Any]]:
     manifest = row_value(store.meta.get("live_graph_manifest"))
     return {
-        row["name"]: row
+        store.joined.head(row["name"]): row
         for row in manifest.get("creatures", [])
         if isinstance(row, dict) and "name" in row
     }
@@ -743,7 +762,8 @@ def select_saved(
     if not names:
         raise TargetNotFound("Saved session contains no agents")
     members = saved_members(store)
-    selected = agent if agent and agent in names else None
+    key = store.joined.head(agent) if agent else None
+    selected = key if key in names else None
     if selected is None and agent:
         selected = next(
             (
@@ -972,7 +992,7 @@ async def live_handoff_source(
     service: LocalTerrariumService, creature: Creature
 ) -> Peer:
     agent = creature.agent
-    name = agent.config.name
+    name = record_key(creature)
     messages = agent.capture_context().messages
     store = live_store(service, creature)
     events = (

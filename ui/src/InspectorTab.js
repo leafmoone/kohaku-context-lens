@@ -17,6 +17,8 @@ import { getLensStore } from "./store.js"
 import {
   buildBucketEntries,
   evaluateWatermarkStatus,
+  formatCost,
+  formatCostTokens,
   formatDurationMs,
   formatPct,
   formatTokens,
@@ -526,6 +528,44 @@ export const InspectorTab = defineComponent({
       ])
     }
 
+    function renderCosts() {
+      const cost = analysis.value.cost_summary
+      const branch = cost?.scope === "branch"
+      const session = tr("inspector.cost.session", null)
+      const scope = branch ? tr("inspector.cost.branch", null) : cost ? session : "—"
+      const cell = (text) => h("td", { class: "is-num kcl-mono" }, text)
+      const row = (label, estimate, covered, unpriced, coveredTokens) =>
+        h("tr", null, [
+          h("th", { scope: "row" }, label),
+          cell(formatCost(estimate)),
+          h("td", {
+            class: "is-num kcl-mono",
+            title: Number.isFinite(coveredTokens)
+              ? `${tr("inspector.table.tokens", null)}: ${formatCostTokens(coveredTokens)}`
+              : null,
+          }, formatCost(covered)),
+          cell(formatCostTokens(unpriced)),
+        ])
+      const priced = cost?.has_priced ? cost : null
+      return h("section", { class: "kcl-card", "data-test": "kcl-section-cost" }, [
+        h("div", { class: "kcl-table-wrap" }, [
+          h("table", { class: "kcl-table" }, [
+            h("thead", null, h("tr", null, [
+              h("th", null, tr("inspector.cost.title", null)),
+              h("th", { class: "is-num" }, tr("inspector.cost.estimate", null)),
+              h("th", { class: "is-num" }, tr("inspector.cost.covered", null)),
+              h("th", { class: "is-num" }, tr("inspector.cost.unpriced", null)),
+            ])),
+            h("tbody", null, [
+              row(scope, priced?.cost_usd, priced?.covered_usd, cost?.unpriced_tokens, priced?.covered_tokens),
+              // The whole session can have prices even when the current branch has none.
+              branch ? row(session, cost.session_cost_usd, cost.session_covered_usd, null, null) : null,
+            ]),
+          ]),
+        ]),
+      ])
+    }
+
     function renderAnatomySection() {
       return h("section", { class: "kcl-card", "data-test": "kcl-section-anatomy" }, [
         h("div", { class: "kcl-card__head" }, [
@@ -937,6 +977,7 @@ export const InspectorTab = defineComponent({
               : h("div", { style: { display: "flex", flexDirection: "column", gap: "16px" } }, [
                   renderRiskBanner(),
                   renderKpiCards(),
+                  renderCosts(),
                   renderAnatomySection(),
                   renderCacheSection(),
                   renderTopToolsSection(),

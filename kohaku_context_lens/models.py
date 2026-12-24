@@ -1,4 +1,4 @@
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 
 class CreatureTarget(TypedDict):
@@ -132,6 +132,20 @@ class CacheTurn(PerfMetrics):
     completion_tokens: int
     hit_rate: float | None
     drop: CacheDrop | None
+    cost_usd: NotRequired[float | None]
+    covered_usd: NotRequired[float | None]
+    unpriced_tokens: NotRequired[int | None]
+
+
+class CostSummary(TypedDict):
+    cost_usd: float
+    covered_usd: float
+    covered_tokens: int
+    unpriced_tokens: int
+    has_priced: bool
+    scope: Literal['branch', 'session']
+    session_cost_usd: float | None
+    session_covered_usd: float | None
 
 
 RiskFlag = Literal["near_compaction", "near_context_window", "signature_chain"]
@@ -143,6 +157,7 @@ class Analysis(TypedDict):
     context: Context
     anatomy: Anatomy
     cache_turns: list[CacheTurn]
+    cost_summary: CostSummary | None
     risk_flags: list[RiskFlag]
 
 

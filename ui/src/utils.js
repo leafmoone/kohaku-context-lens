@@ -17,6 +17,21 @@ export const DEFAULT_PREFS = Object.freeze({
   fragile_patterns: "antigravity",
 })
 
+const usd = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  maximumFractionDigits: 6,
+})
+
+export function formatCost(value) {
+  if (!Number.isFinite(value) || value < 0) return "—"
+  return value > 0 && value < 0.000001 ? "< $0.000001" : usd.format(value)
+}
+
+export function formatCostTokens(value) {
+  return Number.isFinite(value) && value >= 0 ? formatTokens(value) : "—"
+}
+
 export function formatTokens(value) {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
     return "--"

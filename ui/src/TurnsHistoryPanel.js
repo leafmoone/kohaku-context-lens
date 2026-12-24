@@ -1,5 +1,5 @@
 import { computed, defineComponent, h, ref } from "vue"
-import { formatDurationMs, formatPct, formatTokens, formatTps } from "./utils.js"
+import { formatCost, formatCostTokens, formatDurationMs, formatPct, formatTokens, formatTps } from "./utils.js"
 
 const TURNS_PAGE_SIZE = 50
 
@@ -38,6 +38,7 @@ export const TurnsHistorySection = defineComponent({
                 h("th", { class: "is-num" }, tr("inspector.table.promptTokens", null)),
                 h("th", { class: "is-num" }, tr("inspector.table.cachedTokens", null)),
                 h("th", { class: "is-num" }, tr("inspector.table.completionTokens", null)),
+                h("th", { class: "is-num" }, tr("inspector.cost.estimate", null)),
                 h("th", { class: "is-num" }, tr("inspector.table.hitRate", null)),
                 h("th", { class: "is-num" }, tr("inspector.table.ttft", null)),
                 h("th", { class: "is-num" }, tr("inspector.table.ftps", null)),
@@ -60,6 +61,13 @@ export const TurnsHistorySection = defineComponent({
                     { class: "is-num kcl-mono" },
                     formatTokens(turn.completion_tokens),
                   ),
+                  h("td", {
+                    class: "is-num kcl-mono",
+                    title: [
+                      `${tr("inspector.cost.covered", null)}: ${formatCost(turn.covered_usd)}`,
+                      `${tr("inspector.cost.unpriced", null)}: ${formatCostTokens(turn.unpriced_tokens)}`,
+                    ].join(" · "),
+                  }, formatCost(turn.cost_usd)),
                   h("td", { class: "is-num kcl-mono" }, formatPct(turn.hit_rate)),
                   h("td", { class: "is-num kcl-mono" }, formatDurationMs(turn.ttft_ms)),
                   h("td", { class: "is-num kcl-mono" }, formatTps(turn.prefill_tps)),
