@@ -85,6 +85,13 @@ class ToolOutput(TypedDict):
     share: float
 
 
+class PromptSection(TypedDict):
+    title: str
+    bucket: Bucket
+    estimated_tokens: int
+    share: float
+
+
 Basis = Literal["live_context", "saved_snapshot", "event_replay"]
 
 
@@ -94,6 +101,7 @@ class Anatomy(TypedDict):
     estimated_tokens: int
     buckets: Buckets
     top_tool_outputs: list[ToolOutput]
+    top_prompt_sections: list[PromptSection]
 
 
 DropReason = Literal[

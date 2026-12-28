@@ -152,10 +152,7 @@ def normalized_saved_path(session_dir: Path, saved_name: str) -> Path:
 
 
 def is_kohakutr(path: Path) -> bool:
-    stem, separator, version = path.name.rpartition(".kohakutr.v")
-    return path.suffix == ".kohakutr" or bool(
-        stem and separator and version.isdecimal()
-    )
+    return re.fullmatch(r".+\.kohakutr(?:[.-]v[0-9]+)?", path.name) is not None
 
 
 def scoped_saved_paths(session_dir: Path) -> Iterator[tuple[str, Path]]:
@@ -356,7 +353,7 @@ def _indexed_usage(
 ) -> Usage:
     # A live writer owns its append cursor; never pin it in the cache or flush it.
     owner = _file_version(Path(store.path)) if store._readonly else ref(store)
-    index = _event_index(owner, namespace, store._branch_maxima.invalidation_epoch)
+    index = _event_index(owner, namespace, store._branch_maxima._generation)
     with index.lock:
         sequences = getattr(store, "_event_seq", None)
         stop = sequences.get(namespace, 0) if sequences is not None else None

@@ -15,6 +15,7 @@ import { TurnsHistorySection } from "./TurnsHistoryPanel.js"
 import { translateLensText } from "./i18n.js"
 import { getLensStore } from "./store.js"
 import {
+  BUCKET_ORDER,
   buildBucketEntries,
   evaluateWatermarkStatus,
   formatCost,
@@ -622,6 +623,38 @@ export const InspectorTab = defineComponent({
       ])
     }
 
+    function renderPromptSections() {
+      const sections = analysis.value.anatomy?.top_prompt_sections
+      return h("section", { class: "kcl-card", "data-test": "kcl-section-prompt-sections" }, [
+        h("h3", { class: "kcl-card__title" }, tr("inspector.section.promptSections", null)),
+        !Array.isArray(sections) || !sections.length
+          ? h("div", { class: "kcl-popover__empty" }, tr("inspector.section.noPromptSections", null))
+          : sections.map((section, index) => {
+              const color = `kcl-bucket-color-${BUCKET_ORDER.indexOf(section.bucket)}`
+              const share = formatPct(section.share)
+              return h("div", { key: index, class: "kcl-prompt-row", "data-test": "kcl-prompt-row" }, [
+                h("div", { class: "kcl-prompt-line" }, [
+                  h("strong", { class: "kcl-prompt-title" }, section.title),
+                  h("span", { class: "kcl-prompt-bucket" }, [
+                    h("span", { class: ["kcl-swatch", color] }),
+                    tr(`bucket.${section.bucket}`, null),
+                  ]),
+                  h("span", { class: "kcl-mono kcl-prompt-count" },
+                    tr("inspector.section.promptTokens", { count: section.estimated_tokens.toLocaleString() }),
+                  ),
+                  h("span", { class: "kcl-mono kcl-prompt-share" }, share),
+                ]),
+                h("div", { class: "kcl-meter", "aria-hidden": "true" }, [
+                  h("div", {
+                    class: ["kcl-meter__fill", color],
+                    style: { width: `${(section.share * 100).toFixed(2)}%` },
+                  }),
+                ]),
+              ])
+            }),
+      ])
+    }
+
     function renderDropDetails(drop) {
       const details = []
       if (Number.isFinite(drop.before_rate)) {
@@ -979,6 +1012,7 @@ export const InspectorTab = defineComponent({
                   renderKpiCards(),
                   renderCosts(),
                   renderAnatomySection(),
+                  renderPromptSections(),
                   renderCacheSection(),
                   renderTopToolsSection(),
                   renderHandoffSection(),

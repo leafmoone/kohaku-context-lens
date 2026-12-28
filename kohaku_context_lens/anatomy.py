@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from heapq import nlargest
 from typing import Any, cast
 
+from kohakuterrarium.core.conversation.sent_prompt import PROMPT
+from kohakuterrarium.core.conversation.slips import placed_slips
 from kohakuterrarium.llm.cost import add_cost, cost_fields, estimated_cost
 
 from .models import (
@@ -15,6 +17,7 @@ from .models import (
     CacheTurn,
     Context,
     CostSummary,
+    PromptSection,
     RiskFlag,
     ToolOutput,
 )
@@ -32,7 +35,10 @@ BUCKETS = (
 _CONTEXT_FILES = re.compile(
     r"<!-- kt-context-files -->.*?(?:<!-- /?kt-context-files -->|\Z)", re.DOTALL
 )
-_HEADING = re.compile(r"^(#{1,6})[ \t]+([^\n]+)", re.MULTILINE)
+_HEADING = re.compile(
+    r"^(?:(#{1,6})[ \t]+([^\r\n]+)|<([\w:.-]+)>|\[([^\]\r\n]+)\][ \t]*\r?$)",
+    re.MULTILINE,
+)
 _TOOL_BOUNDARY = re.compile(
     r"^\[Tool ([^\s\]]+) (?:completed|cancelled|failed(?:, exit [^\]]+)?)\]",
     re.MULTILINE,
@@ -180,8 +186,8 @@ def prompt_sections(text: str, base: Bucket) -> Iterator[tuple[Bucket, str]]:
     current: Bucket = base
     scopes: list[tuple[int, Bucket]] = [(0, base)]
     for marker in _HEADING.finditer(text):
-        heading = marker[2].strip().lower().rstrip(":")
-        level = len(marker[1])
+        heading = (marker[2] or marker[3] or marker[4]).strip().lower().rstrip(":")
+        level = len(marker[1]) if marker[1] else 1
         while scopes[-1][0] >= level:
             scopes.pop()
         bucket = scopes[-1][1]
@@ -192,9 +198,9 @@ def prompt_sections(text: str, base: Bucket) -> Iterator[tuple[Bucket, str]]:
         elif heading in _SKILLS_HEADINGS:
             bucket = "skills_tools"
         scopes.append((level, bucket))
-        if bucket != current:
+        if marker.start() > cursor:
             yield current, text[cursor : marker.start()]
-            cursor, current = marker.start(), bucket
+        cursor, current = marker.start(), bucket
     yield current, text[cursor:]
 
 
@@ -320,12 +326,31 @@ def analyze_messages(
     buckets = dict.fromkeys(BUCKETS, 0)
     calls = tool_event_calls(events) if include_outputs else {}
     outputs: list[ToolOutput] = []
+    sections: list[PromptSection] = []
+
+    def count_prompt(text: str, base: Bucket) -> None:
+        for section, body in context_sections(text, base):
+            count = estimate_tokens(body)
+            buckets[section] += count
+            if include_outputs and body.strip():
+                marker = _HEADING.match(body)
+                sections.append(PromptSection(
+                    title=marker[0].strip() if marker else "Base Prompt",
+                    bucket=section,
+                    estimated_tokens=count,
+                    share=0.0,
+                ))
+
     active_turn = None
     for message in messages:
         meta = row_value(message.get("metadata"))
         active_turn = turn_index(meta) or active_turn
         bucket = message_bucket(message, meta)
         texts = content_texts(message.get("content"))
+        # A sent KT prompt stays frozen; subsequent system sections travel on slips.
+        for slip in placed_slips(message.get("metadata")):
+            if slip.source == PROMPT:
+                count_prompt(slip.text, "system_prompt")
 
         for item in message.get("tool_calls") or ():
             item = row_value(item)
@@ -372,7 +397,9 @@ def analyze_messages(
                     )
         else:
             for text in texts:
-                if bucket in ("chat_channels", "system_prompt"):
+                if message.get("role") in ("system", "developer"):
+                    count_prompt(text, bucket)
+                elif bucket == "chat_channels":
                     for section, body in context_sections(text, bucket):
                         buckets[section] += estimate_tokens(body)
                 else:
@@ -386,12 +413,16 @@ def analyze_messages(
     top = nlargest(10, outputs, key=lambda item: item["estimated_tokens"])
     for item in top:
         item["share"] = item["estimated_tokens"] / total
+    top_sections = nlargest(8, sections, key=lambda row: row["estimated_tokens"])
+    for row in top_sections:
+        row["share"] = row["estimated_tokens"] / total
     return {
         "basis": basis,
         "message_count": len(messages),
         "estimated_tokens": total,
         "buckets": cast(Buckets, buckets),
         "top_tool_outputs": top,
+        "top_prompt_sections": top_sections,
     }
 
 

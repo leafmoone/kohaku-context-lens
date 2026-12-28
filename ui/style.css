@@ -804,6 +804,44 @@ html.dark .kcl-btn--primary {
   margin: 2px 0 0;
 }
 
+.kcl-prompt-row {
+  display: grid;
+  gap: 5px;
+  font-size: var(--kt-fs-body, 0.8125rem);
+}
+
+.kcl-prompt-line {
+  display: flex;
+  align-items: center;
+  gap: 4px 10px;
+  flex-wrap: wrap;
+}
+
+.kcl-prompt-title {
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
+
+.kcl-prompt-bucket {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--kcl-surface-alt);
+  font-size: var(--kt-fs-caption, 0.75rem);
+}
+
+.kcl-prompt-count {
+  margin-inline-start: auto;
+}
+
+.kcl-prompt-share {
+  min-width: 5ch;
+  text-align: end;
+  color: var(--kcl-text-muted);
+}
+
 .kcl-kpi-card {
   border-radius: 0.75rem;
   border: 1px solid var(--kcl-border);
