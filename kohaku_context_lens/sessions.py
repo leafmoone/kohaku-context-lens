@@ -11,12 +11,12 @@ from typing import Any
 from weakref import ref
 
 from kohakuterrarium.core.compact.manager import CompactConfig
-from kohakuterrarium.core.conversation.continuation import (
+from kohakuterrarium.core.token_ledger import TokenLedger, context_window
+from kohakuterrarium.session.conversation.chosen import (
     branch_view_state_key,
     live_branch_path,
     normalize_branch_view,
 )
-from kohakuterrarium.core.token_ledger import TokenLedger, context_window
 from kohakuterrarium.session.history.replay import (
     replay_conversation,
     select_live_event_ids,

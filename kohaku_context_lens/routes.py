@@ -4,8 +4,8 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from kohakuterrarium.api.auth.accounts.models import User
 from kohakuterrarium.api.auth.dependencies import get_optional_user
-from kohakuterrarium.api.auth.models import User
 from kohakuterrarium.api.deps import get_service
 from kohakuterrarium.api.ext import current_engine, get_auth_config
 from kohakuterrarium.terrarium import Terrarium, TerrariumService

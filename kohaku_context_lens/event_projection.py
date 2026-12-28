@@ -8,7 +8,7 @@ from typing import Any
 from kohakuterrarium.llm.cost import COST_FIELDS
 from kohakuterrarium.session.history.replay import select_live_event_ids
 from kohakuterrarium.session.store import SessionStore
-from kohakuterrarium.session.store.records.snapshot import branch_path
+from kohakuterrarium.session.store.records.conversation.snapshot import branch_path
 from kohakuterrarium.session.vault.io import key_text, read_prefix, read_values
 
 from .anatomy import Row, argument_map, preview_line, row_value, tool_target
