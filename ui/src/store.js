@@ -87,8 +87,8 @@ export function createLensStore(kt) {
   let turnEndTimer = null
   let workScope = null
   let inflightAnalysis = null
+  const analysisRequests = new Map()
   const sessionCreaturesSeq = new Map()
-  const queuedBadgeSessions = new Set()
   const inflightBadgeSessions = new Map()
 
   function clearHandoffIfStale(nextKey) {
@@ -206,8 +206,18 @@ export function createLensStore(kt) {
     delete state.sessionErrors[sid]
   }
 
-  async function fetchAnalysis(query) {
-    if (disposed || !kt || !kt.api) return null
+  // Share the HTTP request across views without sharing their state-write guards.
+  function requestAnalysis(query) {
+    const key = buildTargetKey(query)
+    if (analysisRequests.has(key)) return analysisRequests.get(key)
+    const request = kt.api.get("/analysis", { params: query })
+      .finally(() => analysisRequests.delete(key))
+    analysisRequests.set(key, request)
+    return request
+  }
+
+  function fetchAnalysis(query) {
+    if (disposed || !kt || !kt.api) return Promise.resolve(null)
     if (!query) {
       analysisGeneration += 1
       inflightAnalysis = null
@@ -216,7 +226,7 @@ export function createLensStore(kt) {
       state.analysisError = ""
       state.analysisLoading = false
       clearHandoffIfStale("")
-      return null
+      return Promise.resolve(null)
     }
 
     const targetKey = buildTargetKey(query)
@@ -232,9 +242,11 @@ export function createLensStore(kt) {
     state.analysisLoading = true
     state.analysisError = ""
 
-    const run = (async () => {
+    const flight = { key: targetKey, sessionId: query.session_id, promise: null, trailing: null }
+    inflightAnalysis = flight
+    flight.promise = (async () => {
       try {
-        const resp = await kt.api.get("/analysis", { params: query })
+        const resp = await requestAnalysis(query)
         if (disposed || mine !== analysisGeneration) return null
         const data = resp && resp.data ? resp.data : null
         state.analysis = data
@@ -249,22 +261,31 @@ export function createLensStore(kt) {
         }
         return null
       } finally {
-        if (inflightAnalysis && inflightAnalysis.generation === mine) {
+        if (inflightAnalysis === flight) {
           inflightAnalysis = null
-        }
-        if (!disposed && mine === analysisGeneration) {
           state.analysisLoading = false
         }
       }
     })()
-
-    inflightAnalysis = { key: targetKey, generation: mine, promise: run }
-    return run
+    return flight.promise
   }
 
   function fetchFreshAnalysis(query) {
-    inflightAnalysis = null
-    return fetchAnalysis(query)
+    const flight = inflightAnalysis
+    if (!flight || flight.key !== buildTargetKey(query)) return fetchAnalysis(query)
+    if (!flight.trailing) {
+      const generation = analysisGeneration
+      flight.trailing = flight.promise.then(() => {
+        if (disposed || generation !== analysisGeneration) return null
+        const current = resolveActiveQuery()
+        if (buildTargetKey(current) !== flight.key) return null
+        const next = fetchAnalysis(current)
+        // Requests during the trailing pass join it rather than extending the queue.
+        if (inflightAnalysis) inflightAnalysis.trailing = next
+        return next
+      })
+    }
+    return flight.trailing
   }
 
   async function runSessionSummaryFetch(sessionId) {
@@ -272,7 +293,7 @@ export function createLensStore(kt) {
     const mySeq = (sessionCreaturesSeq.get(sessionId) || 0) + 1
     sessionCreaturesSeq.set(sessionId, mySeq)
     try {
-      const resp = await kt.api.get("/analysis", { params: { session_id: String(sessionId) } })
+      const resp = await requestAnalysis({ session_id: sessionId })
       if (disposed) return null
       const data = resp && resp.data ? resp.data : null
       if (data && Array.isArray(data.creatures) && sessionCreaturesSeq.get(sessionId) === mySeq) {
@@ -292,41 +313,28 @@ export function createLensStore(kt) {
         })
       }
       return null
-    } finally {
-      inflightBadgeSessions.delete(sessionId)
     }
   }
 
   function requestSessionSummary(sessionId) {
     const sid = String(sessionId || "").trim()
     if (disposed || !sid) return Promise.resolve(null)
-    const liveKey = buildTargetKey(buildLiveQuery(sid, ""))
-    if (inflightAnalysis && inflightAnalysis.key === liveKey) {
-      return inflightAnalysis.promise
-    }
-    if (inflightBadgeSessions.has(sid)) {
-      return inflightBadgeSessions.get(sid)
-    }
-    if (queuedBadgeSessions.has(sid)) {
-      return Promise.resolve(null)
-    }
-    queuedBadgeSessions.add(sid)
-    return new Promise((resolve) => {
-      queueMicrotask(() => {
-        queuedBadgeSessions.delete(sid)
-        if (disposed) {
-          resolve(null)
-          return
-        }
-        if (inflightBadgeSessions.has(sid)) {
-          inflightBadgeSessions.get(sid).then(resolve)
-          return
-        }
-        const promise = runSessionSummaryFetch(sid)
-        inflightBadgeSessions.set(sid, promise)
-        promise.then(resolve)
-      })
-    })
+    if (inflightAnalysis?.sessionId === sid) return inflightAnalysis.promise
+    if (inflightBadgeSessions.has(sid)) return inflightBadgeSessions.get(sid)
+
+    // Badges can mount before the detail view in the same render pass.
+    const promise = Promise.resolve().then(() => {
+      if (disposed) return null
+      if (inflightAnalysis?.sessionId === sid) return inflightAnalysis.promise
+      const latest = state.analysis
+      if (latest?.target?.session_id === sid && Array.isArray(latest.creatures) && !state.analysisError) {
+        if (state.sessionCreatures[sid] !== latest.creatures) commitSessionCreatures(sid, latest.creatures)
+        return latest
+      }
+      return runSessionSummaryFetch(sid)
+    }).finally(() => inflightBadgeSessions.delete(sid))
+    inflightBadgeSessions.set(sid, promise)
+    return promise
   }
 
   async function fetchHandoff(query) {
@@ -513,18 +521,16 @@ export function createLensStore(kt) {
             void fetchAnalysis(buildLiveQuery(next.sessionId, next.creatureId))
           }
 
-          if (prev && prev.busy && !next.busy && next.sessionId) {
-            if (turnEndTimer !== null) {
-              clearTimeout(turnEndTimer)
-            }
+          if (turnEndTimer !== null && (targetChanged || next.busy)) {
+            clearTimeout(turnEndTimer)
+            turnEndTimer = null
+          }
+          if (!targetChanged && prev.busy && !next.busy && next.sessionId) {
             turnEndTimer = setTimeout(() => {
               turnEndTimer = null
-              if (disposed) return
-              if (state.followActive || (state.pinnedTarget && state.pinnedTarget.session_id === next.sessionId)) {
-                void fetchFreshAnalysis(resolveActiveQuery())
-              } else if (state.sessionCreatures[next.sessionId]) {
-                void requestSessionSummary(next.sessionId)
-              }
+              if (disposed || state.work.busy || state.work.sessionId !== next.sessionId) return
+              const current = resolveActiveQuery()
+              if (current?.session_id === next.sessionId) void fetchFreshAnalysis(current)
             }, TURN_END_DEBOUNCE_MS)
           }
         },
@@ -546,8 +552,8 @@ export function createLensStore(kt) {
       workScope.stop()
       workScope = null
     }
+    analysisRequests.clear()
     sessionCreaturesSeq.clear()
-    queuedBadgeSessions.clear()
     inflightBadgeSessions.clear()
   }
 

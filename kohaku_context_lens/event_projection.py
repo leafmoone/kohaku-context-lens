@@ -9,7 +9,6 @@ from kohakuterrarium.llm.cost import COST_FIELDS
 from kohakuterrarium.session.history.replay import select_live_event_ids
 from kohakuterrarium.session.store import SessionStore
 from kohakuterrarium.session.store.records.conversation.snapshot import branch_path
-from kohakuterrarium.session.vault.io import key_text, read_prefix, read_values
 
 from .anatomy import Row, argument_map, preview_line, row_value, tool_target
 from .cache import _MARKERS, event_kind, timestamp, token_counts
@@ -48,12 +47,8 @@ class Segment:
 
 
 def event_stream(store: SessionStore, namespace: str) -> Iterator[dict[str, Any]]:
-    # get_events() flushes the live writer. Preserve the vault's physical key order.
-    for key, row in read_prefix(
-        store.events, f"{namespace}:e", what="context lens event"
-    ):
-        if key_text(key).rsplit(":e", 1)[0] == namespace:
-            yield row
+    for _, event in store.iter_events(namespace, 0, store.event_sequence(namespace)):
+        yield event
 
 
 def _lineage(row: Row) -> tuple:
@@ -127,34 +122,35 @@ def _segments(rows: Iterable[dict[str, Any]]) -> Iterator[Segment]:
         yield Segment(anchor, kept)
 
 
-def _read_range(
+type Sentinel = tuple[int, object, object, object, object, object]
+
+
+def sentinel(seq: int, row: Row) -> Sentinel:
+    # Projection drops some physical rows and rewrites timestamps. Never derive this from a Segment.
+    return (seq, row.get("event_id"), row.get("ts"), row.get("type"),
+            row.get("turn_index"), row.get("branch_id"))
+
+
+def read_range(
     store: SessionStore, namespace: str, start: int, stop: int
-) -> list[Segment] | None:
-    keys = [f"{namespace}:e{seq:06d}" for seq in range(start, stop)]
-    rows = read_values(store.events, keys, what="context lens event")
-    count = 0
-
-    def stream() -> Iterator[dict]:
-        nonlocal count
-        for _, row in rows:
-            count += 1
-            yield row
-
-    segments = list(_segments(stream()))
-    return segments if count == len(keys) else None
+) -> tuple[list[dict], Sentinel | None]:
+    rows = []
+    last = None
+    for seq, event in store.iter_events(namespace, start, stop):
+        rows.append(event)
+        last = seq
+    return rows, sentinel(last, rows[-1]) if last is not None else None
 
 
 def summary_tail(
     store: SessionStore,
     namespace: str,
-    previous: list[Segment],
-    start: int,
     stop: int,
     view: dict[int, int],
     rollup: Row,
 ) -> list[Segment] | None:
     # Never infer the selected branch from the last physical event alone.
-    if not _SUMMARY_WINDOW < stop <= 1_000_000:
+    if stop <= _SUMMARY_WINDOW:
         return None
     path = branch_path(store.state.get(f"{namespace}:snapshot_branch"))
     if (
@@ -163,17 +159,8 @@ def summary_tail(
         or path[-1][0] != rollup.get("turn_index")
     ):
         return None
-    tail = _read_range(store, namespace, max(start, stop - _SUMMARY_WINDOW), stop)
-    if tail is None:
-        return None
-    # Reuse a verified suffix across perf-only updates and same-lineage appends.
-    if previous and start >= stop - _SUMMARY_WINDOW:
-        prior = previous[-1]
-        if not tail:
-            tail = [prior]
-        elif len(tail) == 1 and _lineage(prior.anchor) == _lineage(tail[0].anchor):
-            rows = [*prior.rows, *tail[0].rows][-_SUMMARY_WINDOW:]
-            tail = [Segment(prior.anchor, rows)]
+    # This shortcut is only for immutable, unmounted archives on a worker.
+    tail = list(_segments(row for _, row in store.iter_events(namespace, stop - _SUMMARY_WINDOW, stop)))
     if not tail or branch_path(tail[-1].anchor) != path:
         return None
     rows = tail[-1].rows
@@ -185,24 +172,8 @@ def summary_tail(
     return tail[-1:]
 
 
-def extend_segments(
-    store: SessionStore,
-    namespace: str,
-    previous: list[Segment],
-    start: int,
-    stop: int | None,
-) -> list[Segment]:
-    # Six is a minimum width: e1000000 sorts before e999999. Use vault order there.
-    if (
-        start >= 0
-        and stop is not None
-        and start <= stop <= 1_000_000
-        and not store._readonly
-    ):
-        tail = _read_range(store, namespace, start, stop)
-        if tail is not None:
-            return [*previous, *tail]
-    return list(_segments(event_stream(store, namespace)))
+def project_events(rows: Iterable[dict]) -> list[Segment]:
+    return list(_segments(rows))
 
 
 def select_segments(

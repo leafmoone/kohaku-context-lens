@@ -7,7 +7,9 @@ from typing import Any, cast
 
 from kohakuterrarium.core.conversation.sent_prompt import PROMPT
 from kohakuterrarium.core.conversation.slips import placed_slips
-from kohakuterrarium.llm.cost import add_cost, cost_fields, estimated_cost
+from kohakuterrarium.llm.cost import add_cost, cost_fields, estimated_cost, provider_of
+from kohakuterrarium.llm.profiles.backends import is_subscription
+from kohakuterrarium.utils.file.look import one_look
 
 from .models import (
     Anatomy,
@@ -87,7 +89,7 @@ def turn_index(record: Row) -> int | None:
     return turn if type(turn) is int and turn > 0 else None
 
 
-def usage_cost(row: Row, model: str) -> dict[str, float]:
+def usage_cost(row: Row, model: str, subscriptions: dict[str, bool]) -> dict[str, float]:
     if saved := cost_fields(row):
         return saved
     usage = {
@@ -98,14 +100,27 @@ def usage_cost(row: Row, model: str) -> dict[str, float]:
     }
     if not usage['prompt_tokens'] and not usage['completion_tokens']:
         return {}
-    return estimated_cost(model, usage)
+    provider = provider_of(model)
+    if provider not in subscriptions:
+        subscriptions[provider] = is_subscription(provider)
+    return estimated_cost(model, usage, covered=subscriptions[provider])
 
 
 def cost_summary(
     turns: list[CacheTurn], totals: Mapping[int, Row], calls: Mapping[int, list[tuple[Row, str]]],
     state: Row, branch: bool, model: str,
 ) -> tuple[list[CacheTurn], CostSummary | None]:
+    """Share KT's file lookups only for the duration of this cost projection."""
+    with one_look():
+        return _cost_summary(turns, totals, calls, state, branch, model)
+
+
+def _cost_summary(
+    turns: list[CacheTurn], totals: Mapping[int, Row], calls: Mapping[int, list[tuple[Row, str]]],
+    state: Row, branch: bool, model: str,
+) -> tuple[list[CacheTurn], CostSummary | None]:
     """Count each turn once. The cumulative ledger includes unselected branches."""
+    subscriptions: dict[str, bool] = {}
     rows: list[CacheTurn] = []
     selected: dict[str, float] = {}
     has_priced = False
@@ -114,9 +129,9 @@ def cost_summary(
         cost = cost_fields(totals.get(index, {}))
         if not cost:
             for call, selector in calls.get(index, ()):
-                add_cost(cost, usage_cost(call, selector))
+                add_cost(cost, usage_cost(call, selector, subscriptions))
         if not cost:
-            cost = usage_cost(turn, model)
+            cost = usage_cost(turn, model, subscriptions)
         unpriced = int(cost['unpriced_tokens']) if cost else None
         priced = bool(cost) and (not unpriced or cost['cost_usd'] > 0
                                  or unpriced < turn['prompt_tokens'] + turn['completion_tokens'])
@@ -127,7 +142,7 @@ def cost_summary(
         add_cost(selected, cost)
     session = cost_fields(state)
     if not session and (branch or not selected):
-        session = usage_cost(state, model)
+        session = usage_cost(state, model, subscriptions)
     session_priced = bool(session) and (not session['unpriced_tokens'] or session['cost_usd'] > 0)
     if not branch and session:
         selected = session

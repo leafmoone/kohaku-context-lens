@@ -1,6 +1,6 @@
 import asyncio
 import re
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -57,9 +57,12 @@ from .cache import (
 )
 from .event_projection import (
     Segment,
+    Sentinel,
     event_stream,
-    extend_segments,
+    project_events,
+    read_range,
     select_segments,
+    sentinel,
     summary_tail,
 )
 from .handoff import Peer, packet
@@ -164,13 +167,13 @@ def scoped_saved_paths(session_dir: Path) -> Iterator[tuple[str, Path]]:
                 yield normalize_session_stem(path), resolved
 
 
-def saved_candidates(session_dir: Path) -> list[tuple[str, Path, float, int, int]]:
+def saved_candidates(session_dir: Path) -> list[tuple[str, Path, float, int, int, int]]:
     candidates = []
     for name, path in scoped_saved_paths(session_dir):
         info = path.stat()
         if S_ISREG(info.st_mode):
             candidates.append(
-                (name, path, info.st_mtime, info.st_size, info.st_mtime_ns)
+                (name, path, info.st_mtime, info.st_size, info.st_mtime_ns, info.st_ino)
             )
     return sorted(candidates, key=lambda row: (-row[2], row[0]))[:50]
 
@@ -202,11 +205,9 @@ def saved_agents(store: SessionStore) -> list[str]:
     if len(names) == 1:
         return names
     # SessionStore already restored these namespaces from the physical event keys.
-    sequences = getattr(store, "_event_seq", None)
-    discovered = discover_agents(
-        (f"{name}:e" for name in sequences)
-        if sequences is not None and (names or store._readonly)
-        else map(key_text, scan_keys(store.events))
+    discovered = (
+        [name for name in names if store.event_sequence(name)]
+        if names else discover_agents(map(key_text, scan_keys(store.events)))
     )
     stored = list(map(key_text, scan_keys(store.conversation)))
     members = saved_members(store)
@@ -236,7 +237,7 @@ def saved_agents(store: SessionStore) -> list[str]:
 
 
 @lru_cache(maxsize=256)
-def _cached_saved_agents(path: Path, mtime_ns: int, size: int) -> tuple[str, ...]:
+def _cached_saved_agents(path: Path, mtime_ns: int, size: int, inode: int) -> tuple[str, ...]:
     return tuple(read_saved(path, saved_agents))
 
 
@@ -258,7 +259,7 @@ async def list_targets(service: TerrariumService, session_dir: Path) -> Targets:
                     }
                 )
     attached = attached_stores(service)
-    for name, path, mtime, size, mtime_ns in await asyncio.to_thread(
+    for name, path, mtime, size, mtime_ns, inode in await asyncio.to_thread(
         saved_candidates, session_dir
     ):
         store = attached.get(path)
@@ -266,7 +267,7 @@ async def list_targets(service: TerrariumService, session_dir: Path) -> Targets:
             await store.run(saved_agents, store)
             if store is not None
             else list(
-                await asyncio.to_thread(_cached_saved_agents, path, mtime_ns, size)
+                await asyncio.to_thread(_cached_saved_agents, path, mtime_ns, size, inode)
             )
         )
         targets["saved_sessions"].append(
@@ -323,105 +324,178 @@ def stored_branch_view(store: SessionStore, namespace: str) -> dict[int, int] | 
     return normalize_branch_view(store.state.get(branch_view_state_key(namespace)))
 
 
+@dataclass(frozen=True, slots=True)
+class _Projection:
+    cursor: int = 0
+    maximum: int = -1
+    last: Sentinel | None = None
+    segments: list[Segment] = field(default_factory=list)
+
+
 @dataclass(slots=True)
 class _EventIndex:
     lock: Lock = field(default_factory=Lock)
-    segments: list[Segment] = field(default_factory=list)
-    cursor: int = -1
-    maximum: int = -1
+    head: _Projection = field(default_factory=_Projection)
     revision: tuple = ()
-    partial: bool = False
     results: dict[bool, Usage] = field(default_factory=dict)
 
 
 @lru_cache(maxsize=64)
-def _event_index(owner: object, namespace: str, epoch: int) -> _EventIndex:
+def _event_index(owner: object, namespace: str) -> _EventIndex:
     return _EventIndex()
 
 
-def _file_version(path: Path) -> tuple[Path, int, int]:
+type FileVersion = tuple[Path, int, int, int]
+
+
+def _file_version(path: Path) -> FileVersion:
     info = path.stat()
-    return path, info.st_mtime_ns, info.st_size
+    return path, info.st_mtime_ns, info.st_size, info.st_ino
+
+
+@dataclass(frozen=True, slots=True)
+class _UsageInput:
+    start: int
+    stop: int
+    maximum: int
+    view: dict[int, int] | None
+    state: Row
+    rollups: list[dict]
+    perf: list[dict]
+
+
+def _read_usage(
+    store: SessionStore, namespace: str, previous: _Projection, branch_view: dict[int, int] | None
+) -> _UsageInput:
+    stop = store.event_sequence(namespace)
+    maximum = store.max_event_id(namespace)
+    start = previous.cursor
+    if stop < start or maximum < previous.maximum:
+        start = 0
+    elif start and stop > start:
+        # Only a growing namespace pays for a single physical predecessor check.
+        last = previous.last
+        prior = next(store.iter_events(namespace, last[0], last[0] + 1), None) if last else None
+        if prior is None or sentinel(*prior) != last:
+            start = 0
+    return _UsageInput(
+        start, stop, maximum, stored_branch_view(store, namespace) or branch_view,
+        store.load_token_usage(namespace), store.list_turn_rollups(namespace),
+        store.state.get(perf_key(namespace), []),
+    )
+
+
+def _publish_projection(
+    index: _EventIndex, previous: _Projection, data: _UsageInput,
+    tail: list[Segment], last: Sentinel | None,
+) -> _Projection:
+    # Publish the physical cursor before the expensive summary. Other readers
+    # can now use the new tail even while a different target is being priced.
+    head = _Projection() if not data.start and previous.cursor else previous
+    if last is not None:
+        head = _Projection(last[0] + 1, data.maximum, last, [*head.segments, *tail])
+    elif data.maximum != head.maximum:
+        head = replace(head, maximum=data.maximum)
+    with index.lock:
+        if index.head is previous:
+            if head.segments is not previous.segments:
+                index.results.clear()
+            index.head = head
+    return head
+
+
+def _project_usage(
+    index: _EventIndex, head: _Projection, data: _UsageInput, detail: bool, model: str | None,
+) -> Usage:
+    # The store never takes this lock. A late result belongs to its reader only.
+    revision = (data.view, data.state, data.rollups, data.perf, model)
+    with index.lock:
+        if index.head.segments is head.segments and index.revision == revision and detail in index.results:
+            return index.results[detail]
+        raw, events = select_segments(head.segments, data.view)
+        result = _usage(raw, events, bool(data.view), detail, data.state, data.rollups,
+                        {row['event_id']: row for row in data.perf}, model)
+        if index.head is head:
+            if index.revision != revision:
+                index.results.clear()
+                index.revision = revision
+            index.results[detail] = result
+        return result
+
+
+_IN_FLIGHT: dict[tuple, asyncio.Task] = {}
+
+
+async def _share[T](key: tuple, start: Callable[[], Coroutine[None, None, T]]) -> T:
+    # Only concurrent readers share work. Cancellation of a waiter must not cancel its peers.
+    key = (asyncio.get_running_loop(), *key)
+    task = _IN_FLIGHT.get(key)
+    if task is None:
+        async def run() -> T:
+            try:
+                return await start()
+            finally:
+                _IN_FLIGHT.pop(key, None)
+
+        task = _IN_FLIGHT[key] = asyncio.create_task(run())
+    return await asyncio.shield(task)
+
+
+async def _read_projection(
+    store: SessionStore, namespace: str, index: _EventIndex, branch_view: dict[int, int] | None
+) -> tuple[_UsageInput, _Projection]:
+    previous = index.head
+    data = await store.run(_read_usage, store, namespace, previous, branch_view)
+    tail: list[Segment] = []
+    last = None
+    # Bound the duration of cold reads on a live writer. No lazy vault rows escape.
+    for start in range(data.start, data.stop, 256):
+        rows, mark = await store.run(read_range, store, namespace, start, min(start + 256, data.stop))
+        if rows:
+            last = mark
+            tail.extend(await asyncio.to_thread(project_events, rows))
+    head = await asyncio.to_thread(_publish_projection, index, previous, data, tail, last)
+    return data, head
+
+
+async def _attached_usage(
+    store: SessionStore, namespace: str, detail: bool, branch_view: dict[int, int] | None,
+    model: str | None,
+) -> Usage:
+    index = _event_index(ref(store), namespace)
+    data, head = await _share(
+        ('read', store, namespace, tuple((branch_view or {}).items())),
+        lambda: _read_projection(store, namespace, index, branch_view),
+    )
+    return await asyncio.to_thread(_project_usage, index, head, data, detail, model)
 
 
 def _indexed_usage(
-    store: SessionStore,
-    namespace: str,
-    detail: bool,
-    branch_view: dict[int, int] | None,
+    store: SessionStore, namespace: str, detail: bool, branch_view: dict[int, int] | None,
     configured_model: str | None,
 ) -> Usage:
-    # A live writer owns its append cursor; never pin it in the cache or flush it.
+    # The unmounted archive reader already runs in a worker.
     owner = _file_version(Path(store.path)) if store._readonly else ref(store)
-    index = _event_index(owner, namespace, store._branch_maxima._generation)
-    with index.lock:
-        sequences = getattr(store, "_event_seq", None)
-        stop = sequences.get(namespace, 0) if sequences is not None else None
-        maximum = (
-            store._global_event_id if store._readonly else store.max_event_id(namespace)
-        )
-        view = stored_branch_view(store, namespace) or branch_view
-        state = store.load_token_usage(namespace)
-        rollups = store.list_turn_rollups(namespace)
-        perf = store.state.get(perf_key(namespace), [])
-        revision = (dict(view or {}), state, rollups, perf, configured_model)
-        reset = (
-            stop is None
-            or stop < index.cursor
-            or (maximum is not None and maximum < index.maximum)
-        )
-        # A suffix cannot supply older model records or detail for a newly selected member.
-        summary = not detail and bool(configured_model)
-        refresh = reset or stop != index.cursor or revision != index.revision
-        if index.partial and not summary:
-            refresh = True
-        if refresh:
-            tail = None
-            if (
-                summary
-                and not reset
-                and (index.cursor < 0 or index.partial)
-                and stop is not None
-                and view
-                and rollups
-            ):
-                tail = summary_tail(
-                    store,
-                    namespace,
-                    index.segments,
-                    index.cursor,
-                    stop,
-                    view,
-                    rollups[-1],
-                )
-            if tail is not None:
-                index.segments = tail
-            elif reset or index.partial or stop != index.cursor:
-                start = -1 if reset or index.partial else index.cursor
-                index.segments = extend_segments(
-                    store, namespace, index.segments, start, stop
-                )
-            index.partial = tail is not None
-            index.cursor = stop if stop is not None else -1
-            index.revision = revision
-            index.results.clear()
-        index.maximum = maximum if maximum is not None else -1
-        if detail not in index.results:
-            if index.partial:
-                raw = events = index.segments[0].rows
-            else:
-                raw, events = select_segments(index.segments, view)
-            index.results[detail] = _usage(
-                raw,
-                events,
-                bool(view),
-                detail,
-                state,
-                rollups,
-                {row["event_id"]: row for row in perf},
-                configured_model,
-            )
-        return index.results[detail]
+    index = _event_index(owner, namespace)
+    previous = index.head
+    data = _read_usage(store, namespace, previous, branch_view)
+    if store._readonly and not detail and configured_model and not data.start and data.view and data.rollups:
+        suffix = summary_tail(store, namespace, data.stop, data.view, data.rollups[-1])
+        if suffix:
+            rows = suffix[0].rows
+            return _usage(rows, rows, True, False, data.state, data.rollups,
+                          {row['event_id']: row for row in data.perf}, configured_model)
+    # Keep archival reads streaming: full tool outputs can dwarf their projection.
+    def stream() -> Iterator[dict]:
+        nonlocal last
+        for seq, row in store.iter_events(namespace, data.start, data.stop):
+            last = sentinel(seq, row)
+            yield row
+
+    last = None
+    segments = project_events(stream())
+    head = _publish_projection(index, previous, data, segments, last)
+    return _project_usage(index, head, data, detail, configured_model)
 
 
 def _usage(
@@ -583,7 +657,7 @@ async def live_row(
 ) -> AnalysisRow:
     agent = creature.agent
     target = live_target(creature, is_root)
-    messages = agent.capture_context().messages
+    snapshot = agent.capture_context()
     window, compact_at = context_window(agent)
     config = getattr(agent.compact_manager, "config", None)
     enabled = config.enabled if config is not None else None
@@ -597,8 +671,7 @@ async def live_row(
     )
     store = live_store(service, creature)
     usage = (
-        await store.run(
-            _indexed_usage,
+        await _attached_usage(
             store,
             target["agent"],
             selected,
@@ -626,7 +699,7 @@ async def live_row(
         usage,
     )
     anatomy = await asyncio.to_thread(
-        analyze_messages, messages, "live_context", usage.events, selected
+        lambda: analyze_messages(snapshot.messages, "live_context", usage.events, selected)
     )
     return target, context, anatomy, usage
 
@@ -680,14 +753,17 @@ async def analyze_live(
     creature_id: str | None,
 ) -> Analysis:
     service, creatures, index = select_live(service, session_id, creature_id)
-    ensure_perf_taps(service)
-    rows = await asyncio.gather(
-        *(
-            live_row(service, creature, i == 0, i == index)
-            for i, creature in enumerate(creatures)
+    async def analyze() -> Analysis:
+        ensure_perf_taps(service)
+        rows = await asyncio.gather(
+            *(
+                live_row(service, creature, i == 0, i == index)
+                for i, creature in enumerate(creatures)
+            )
         )
-    )
-    return result_for(live_ref(session_id, creatures[index]), index, list(rows))
+        return result_for(live_ref(session_id, creatures[index]), index, list(rows))
+
+    return await _share(('live', id(service.engine), session_id, id(creatures[index])), analyze)
 
 
 def saved_row(
@@ -701,11 +777,19 @@ def saved_row(
     snapshot = store.load_conversation(agent)
     model = config_model(config)
     usage = _indexed_usage(store, agent, selected, None, model)
+    replay = handoff_events(store, agent, {}) if snapshot is None else []
+    return _saved_row(agent, member, is_root, selected, usage, snapshot, replay)
+
+
+def _saved_row(
+    agent: str, member: dict, is_root: bool, selected: bool, usage: Usage,
+    snapshot: list[dict] | None, replay: list[dict],
+) -> AnalysisRow:
+    config = row_value(member.get('config_snapshot'))
+    model = config_model(config)
     basis: Basis = "saved_snapshot"
     if snapshot is None:
-        snapshot = replay_conversation(
-            handoff_events(store, agent, {}), include_metadata=True
-        )
+        snapshot = replay_conversation(replay, include_metadata=True)
         basis = "event_replay"
     llm_name = model or usage.llm_name
     compact = row_value(config.get("compact"))
@@ -805,6 +889,10 @@ def _saved_result(store: SessionStore, saved_name: str, agent: str | None) -> An
         for i, name in enumerate(names)
         for member in (members.get(name, {}),)
     ]
+    return _combine_saved(saved_name, selected, names, rows)
+
+
+def _combine_saved(saved_name: str, selected: str, names: list[str], rows: list[AnalysisRow]) -> Analysis:
     populated = [
         row
         for row in rows
@@ -830,7 +918,7 @@ class _ArchivedResult:
 
 @lru_cache(maxsize=64)
 def _archive(
-    version: tuple[Path, int, int], saved_name: str, agent: str | None
+    version: FileVersion, saved_name: str, agent: str | None
 ) -> _ArchivedResult:
     return _ArchivedResult()
 
@@ -863,17 +951,38 @@ def clear_analysis_cache() -> None:
     _cached_saved_agents.cache_clear()
 
 
-async def with_saved[T](
-    service: TerrariumService,
-    session_dir: Path,
-    saved_name: str,
-    reader: Callable[[SessionStore], T],
-) -> T:
-    path = await asyncio.to_thread(normalized_saved_path, session_dir, saved_name)
-    store = attached_stores(service).get(path)
-    if store is not None:
-        return await store.run(reader, store)
-    return await asyncio.to_thread(read_saved, path, reader)
+async def _attached_events(store: SessionStore, name: str, view: dict[int, int]) -> list[dict]:
+    stop, chosen = await store.run(lambda: (store.event_sequence(name), stored_branch_view(store, name)))
+    rows = []
+    for start in range(0, stop, 256):
+        chunk, _ = await store.run(read_range, store, name, start, min(start + 256, stop))
+        rows.extend(chunk)
+    return await asyncio.to_thread(selected_events, rows, chosen or view)
+
+
+async def _mounted_row(
+    store: SessionStore, name: str, member: dict, is_root: bool, selected: bool,
+) -> AnalysisRow:
+    model = config_model(row_value(member.get('config_snapshot')))
+    snapshot = await store.run(store.load_conversation, name)
+    usage = await _attached_usage(store, name, selected, None, model)
+    events = await _attached_events(store, name, {}) if snapshot is None else []
+    return await asyncio.to_thread(_saved_row, name, member, is_root, selected, usage, snapshot, events)
+
+
+async def _mounted_result(store: SessionStore, saved_name: str, agent: str | None) -> Analysis:
+    names, selected, members = await store.run(select_saved, store, agent)
+    has_privileged = any(member.get('is_privileged') is True for member in members.values())
+    async def row(name: str, i: int) -> AnalysisRow:
+        member = members.get(name, {})
+        root = bool(member.get('is_privileged')) if has_privileged else i == 0
+        return await _share(
+            ('row', store, name, name == selected),
+            lambda: _mounted_row(store, name, member, root, name == selected),
+        )
+
+    rows = await asyncio.gather(*(row(name, i) for i, name in enumerate(names)))
+    return _combine_saved(saved_name, selected, names, list(rows))
 
 
 async def analyze_saved(
@@ -884,9 +993,12 @@ async def analyze_saved(
 ) -> Analysis:
     path = await asyncio.to_thread(normalized_saved_path, session_dir, saved_name)
     store = attached_stores(service).get(path)
-    if store is not None:
-        return await store.run(saved_result, store, saved_name, agent)
-    return await asyncio.to_thread(_archived_result, path, saved_name, agent, None)
+    async def analyze() -> Analysis:
+        if store is not None:
+            return await _mounted_result(store, saved_name, agent)
+        return await asyncio.to_thread(_archived_result, path, saved_name, agent, None)
+
+    return await _share(('saved', path, store, saved_name, agent), analyze)
 
 
 def recent_channels(store: SessionStore) -> list[tuple[str, Row]]:
@@ -947,16 +1059,23 @@ def saved_handoff(
 ) -> HandoffResult:
     names, selected, members = select_saved(store, agent)
     member = members.get(selected, {})
-    config = row_value(member.get("config_snapshot"))
     _, events, messages = saved_handoff_source(store, selected)
     peers = [saved_handoff_source(store, name) for name in names if name != selected]
-    manifest = row_value(store.meta.get("live_graph_manifest"))
-    cid = text_value(member.get("creature_id"))
+    manifest = row_value(store.meta.get('live_graph_manifest'))
+    return _saved_packet(saved_name, selected, member, manifest, messages, events, recent_channels(store), peers)
+
+
+def _saved_packet(
+    saved_name: str, selected: str, member: Row, manifest: Row, messages: Sequence[Row],
+    events: Sequence[Row], channels: list[tuple[str, Row]], peers: list[Peer],
+) -> HandoffResult:
+    config = row_value(member.get('config_snapshot'))
+    cid = text_value(member.get('creature_id'))
     return packet(
         saved_ref(saved_name, selected),
         messages,
         events,
-        channel_tail(recent_channels(store)),
+        channel_tail(channels),
         config_model(config) or recorded_model(events),
         manifest_wiring(manifest, "listen", cid),
         manifest_wiring(manifest, "send", cid) + output_destinations(config),
@@ -970,12 +1089,23 @@ async def handoff_saved(
     saved_name: str,
     agent: str | None,
 ) -> HandoffResult:
-    return await with_saved(
-        service,
-        session_dir,
-        saved_name,
-        lambda store: saved_handoff(store, saved_name, agent),
-    )
+    path = await asyncio.to_thread(normalized_saved_path, session_dir, saved_name)
+    store = attached_stores(service).get(path)
+    if store is None:
+        return await asyncio.to_thread(read_saved, path, lambda reader: saved_handoff(reader, saved_name, agent))
+    names, selected, members = await store.run(select_saved, store, agent)
+    sources: list[Peer] = []
+    for name in names:
+        events = await _attached_events(store, name, {})
+        messages = await store.run(store.load_conversation, name)
+        if messages is None:
+            messages = await asyncio.to_thread(replay_conversation, events, include_metadata=True)
+        sources.append((name, events, messages))
+    _, events, messages = sources.pop(names.index(selected))
+    manifest = await store.run(lambda: row_value(store.meta.get('live_graph_manifest')))
+    channels = await store.run(recent_channels, store)
+    return await asyncio.to_thread(_saved_packet, saved_name, selected, members.get(selected, {}),
+                                   manifest, messages, events, channels, sources)
 
 
 def handoff_events(
@@ -990,14 +1120,14 @@ async def live_handoff_source(
 ) -> Peer:
     agent = creature.agent
     name = record_key(creature)
-    messages = agent.capture_context().messages
+    snapshot = agent.capture_context()
     store = live_store(service, creature)
     events = (
-        await store.run(handoff_events, store, name, live_branch_path(agent))
+        await _attached_events(store, name, live_branch_path(agent))
         if store is not None
         else []
     )
-    return name, events, messages
+    return name, events, await asyncio.to_thread(lambda: snapshot.messages)
 
 
 async def handoff_live(
